@@ -83,10 +83,14 @@ public class FabricLanguageManager {
     }
 
     public void setServerLanguage(String lang) {
-        this.serverLanguage = lang;
+        if (lang == null || lang.trim().isEmpty()) {
+            return;
+        }
+        String normalized = lang.trim().toLowerCase(Locale.ROOT);
+        this.serverLanguage = normalized;
         saveServerConfig();
         if (ImageFrameMod.instance != null && ImageFrameMod.instance.getConfig() != null) {
-            ImageFrameMod.instance.getConfig().set("Settings.Language", lang);
+            ImageFrameMod.instance.getConfig().set("Settings.Language", normalized);
             try {
                 ImageFrameMod.instance.getConfig().save(new File(ImageFrameMod.instance.getConfigFolder(), "config.yml"));
             } catch (Exception ignored) {}
@@ -98,9 +102,17 @@ public class FabricLanguageManager {
     }
 
     public void reloadLanguages() {
+        loadServerConfig();
         loadTranslationsFromDisk();
         // Asynchronously check and download remote translations from Crowdin / API
         Thread.ofVirtual().start(this::downloadRemoteTranslations);
+    }
+
+    public boolean isLanguageAvailable(String lang) {
+        if (lang == null || lang.trim().isEmpty()) {
+            return false;
+        }
+        return getAvailableLanguages().contains(lang.trim().toLowerCase(Locale.ROOT));
     }
 
     public void loadTranslationsFromDisk() {

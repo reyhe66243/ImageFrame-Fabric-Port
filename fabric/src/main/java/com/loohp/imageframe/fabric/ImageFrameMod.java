@@ -62,11 +62,16 @@ public class ImageFrameMod implements ModInitializer {
         // Register native Fabric events
         FabricEventsRegistrar.register();
 
-        // Register server started callback to bind PlayerList
+        // Register server started / stopping callbacks to bind and clean up session state
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             FabricImageMapManager.setPlayerListSource(server.getPlayerList());
             // Initialize the map manager
             FabricImageMapManager.getInstance();
+        });
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            FabricImageMapManager.onServerStopping();
+            FabricEventsRegistrar.clearSessionState();
+            ImageFrameNetworkHandler.clearSessionState();
         });
 
         LOGGER.info("[ImageFrame] ImageFrame Mod initialized successfully.");

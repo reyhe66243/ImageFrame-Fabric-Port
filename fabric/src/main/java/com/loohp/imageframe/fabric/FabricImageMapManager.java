@@ -34,7 +34,7 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.InputStream;
-import java.net.URL;
+import java.net.URI;
 import java.net.URLConnection;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -55,7 +55,8 @@ public class FabricImageMapManager {
         public long creationDate;
 
         // Animation metadata if it is a GIF
-        public boolean isAnimated;
+        public volatile boolean isAnimated;
+        public volatile int frameCount = 1;
         public List<byte[][]> framesColors; // Frame list, each frame has [tileIndex][colorBytes]
         public List<Integer> framesDelays; // Delays in ms
         public int currentFrameIndex = 0;
@@ -64,11 +65,13 @@ public class FabricImageMapManager {
 
         // Transient (not persisted): empty maps consumed on creation, refunded if the creation fails
         public int consumedEmptyMaps = 0;
+        public volatile boolean deleted = false;
     }
 
     public static class PlayerSelection {
         public ItemFrame corner1;
         public ItemFrame corner2;
+        public float yaw = 0F;
         public boolean active = false;
     }
 
@@ -196,6 +199,84 @@ public class FabricImageMapManager {
         return selections.get(uuid);
     }
 
+    public void clearSelection(UUID uuid) {
+        selections.remove(uuid);
+    }
+
+    public boolean deleteMap(FabricImageMap map) {
+        if (map == null) {
+            return false;
+        }
+        map.deleted = true;
+        maps.remove(map.name.toLowerCase(), map);
+        deleteMapFolder(map);
+        return true;
+    }
+
+    private synchronized int allocateNextIndex() {
+        int nextIndex = 0;
+        File dataFolder = new File(ImageFrameMod.instance.getConfigFolder(), "data");
+        while (true) {
+            if (!new File(dataFolder, String.valueOf(nextIndex)).exists()) {
+                boolean inUse = false;
+                for (FabricImageMap m : maps.values()) {
+                    if (m.index == nextIndex) {
+                        inUse = true;
+                        break;
+                    }
+                }
+                if (!inUse) {
+                    new File(dataFolder, String.valueOf(nextIndex)).mkdirs();
+                    return nextIndex;
+                }
+            }
+            nextIndex++;
+        }
+    }
+
+    public static boolean isHttpOrHttpsUrl(String url) {
+        if (url == null || url.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(url.trim());
+            String scheme = uri.getScheme();
+            return scheme != null
+                    && (scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
+                    && uri.getHost() != null
+                    && !uri.getHost().isBlank();
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    public static boolean isUrlAllowed(String url) {
+        if (!isHttpOrHttpsUrl(url)) {
+            return false;
+        }
+        if (ImageFrameMod.instance == null || !ImageFrameMod.instance.isRestrictImageUrl()) {
+            return true;
+        }
+        String lowerUrl = url.trim().toLowerCase(Locale.ROOT);
+        for (String rawPrefix : ImageFrameMod.instance.getImageUrlWhitelist()) {
+            if (rawPrefix == null) {
+                continue;
+            }
+            String prefix = rawPrefix.trim().toLowerCase(Locale.ROOT);
+            if (prefix.isEmpty() || !lowerUrl.startsWith(prefix)) {
+                continue;
+            }
+            if (prefix.endsWith("/") || lowerUrl.length() == prefix.length()) {
+                return true;
+            }
+            char next = lowerUrl.charAt(prefix.length());
+            if (next == '/' || next == '?' || next == '#' || next == ':') {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public Map<String, FabricImageMap> getMaps() {
         return maps;
     }
@@ -268,7 +349,9 @@ public class FabricImageMapManager {
                 com.google.gson.JsonArray mapDataArray = new com.google.gson.JsonArray();
                 if (map.isAnimated) {
                     int u = 0;
-                    int numFrames = map.framesColors != null ? map.framesColors.size() : 0;
+                    int numFrames = (map.framesColors != null && !map.framesColors.isEmpty())
+                            ? map.framesColors.size()
+                            : Math.max(1, map.frameCount);
                     for (int i = 0; i < map.mapIds.size(); i++) {
                         int id = map.mapIds.get(i);
                         com.google.gson.JsonObject obj = new com.google.gson.JsonObject();
@@ -412,6 +495,7 @@ public class FabricImageMapManager {
 
                 map.isAnimated = true;
                 map.framesColors = new CopyOnWriteArrayList<>(framesColors);
+                map.frameCount = Math.max(1, map.framesColors.size());
                 List<Integer> delays = new ArrayList<>(numFrames);
                 if (json.has("delays") && json.get("delays").isJsonArray()) {
                     com.google.gson.JsonArray delaysArr = json.get("delays").getAsJsonArray();
@@ -466,6 +550,7 @@ public class FabricImageMapManager {
                 map.isAnimated = false;
                 map.framesColors = new CopyOnWriteArrayList<>();
                 map.framesColors.add(frameTilesColors);
+                map.frameCount = 1;
                 List<Integer> delays = new ArrayList<>();
                 delays.add(0);
                 map.framesDelays = delays;
@@ -494,6 +579,7 @@ public class FabricImageMapManager {
                 scaledFrames.add(scaleTo(rawImg, targetWidth, targetHeight));
             }
 
+            int writtenCount = 0;
             if (map.isAnimated && scaledFrames.size() > 1) {
                 int u = 0;
                 for (int i = 0; i < map.mapIds.size(); i++) {
@@ -507,6 +593,7 @@ public class FabricImageMapManager {
                         u++;
                     }
                 }
+                writtenCount = u;
             } else {
                 BufferedImage scaled = scaledFrames.get(0);
                 for (int i = 0; i < map.mapIds.size(); i++) {
@@ -515,6 +602,25 @@ public class FabricImageMapManager {
                     BufferedImage tileImg = scaled.getSubimage(x * 128, y * 128, 128, 128);
                     File outFile = new File(folder, i + ".png");
                     ImageIO.write(tileImg, "png", outFile);
+                }
+                writtenCount = map.mapIds.size();
+            }
+
+            // Prune stale numbered PNGs left over from a longer previous animation
+            File[] existingFiles = folder.listFiles();
+            if (existingFiles != null) {
+                for (File existing : existingFiles) {
+                    String fname = existing.getName();
+                    if (!fname.endsWith(".png")) {
+                        continue;
+                    }
+                    try {
+                        int idx = Integer.parseInt(fname.substring(0, fname.length() - 4));
+                        if (idx >= writtenCount) {
+                            existing.delete();
+                        }
+                    } catch (NumberFormatException ignored) {
+                    }
                 }
             }
         } catch (Exception e) {
@@ -544,10 +650,19 @@ public class FabricImageMapManager {
                             UUID creator = json.has("creator") ? UUID.fromString(json.get("creator").getAsString()) : UUID.randomUUID();
                             String dithering = json.has("ditheringType") ? json.get("ditheringType").getAsString() : "floyd-steinberg";
                             long creationTime = json.has("creationTime") ? json.get("creationTime").getAsLong() : System.currentTimeMillis();
+                            String type = json.has("type") ? json.get("type").getAsString() : "";
+                            boolean animated = type.contains("animated");
+                            int frameCount = 1;
 
                             List<Integer> mapIds = new ArrayList<>();
                             if (json.has("mapdata")) {
                                 com.google.gson.JsonArray mapDataArray = json.get("mapdata").getAsJsonArray();
+                                if (animated && !mapDataArray.isEmpty()) {
+                                    com.google.gson.JsonObject firstTile = mapDataArray.get(0).getAsJsonObject();
+                                    if (firstTile.has("images") && firstTile.get("images").isJsonArray()) {
+                                        frameCount = Math.max(1, firstTile.get("images").getAsJsonArray().size());
+                                    }
+                                }
                                 for (com.google.gson.JsonElement elem : mapDataArray) {
                                     com.google.gson.JsonObject obj = elem.getAsJsonObject();
                                     if (obj.has("mapid")) {
@@ -567,6 +682,8 @@ public class FabricImageMapManager {
                             map.dithering = dithering;
                             map.isCombined = json.has("isCombined") ? json.get("isCombined").getAsBoolean() : false;
                             map.creationDate = creationTime;
+                            map.isAnimated = animated;
+                            map.frameCount = frameCount;
 
                             maps.put(name.toLowerCase(), map);
                         } catch (Exception e) {
@@ -580,7 +697,7 @@ public class FabricImageMapManager {
 
         // Load and process images asynchronously to update states and animations
         for (FabricImageMap map : maps.values()) {
-            Scheduler.runTaskAsynchronously(null, () -> loadAndProcessImageAsync(map, false, null, null));
+            Scheduler.runTaskAsynchronously(null, () -> loadAndProcessImageAsync(map, false, null, null, 0));
         }
     }
 
@@ -594,6 +711,7 @@ public class FabricImageMapManager {
             player.sendSystemMessage(Component.literal("§a[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.selection.corner1")));
         } else if (selection.corner2 == null) {
             selection.corner2 = itemFrame;
+            selection.yaw = player.getYRot();
             player.sendSystemMessage(Component.literal("§a[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.selection.corner2")));
             selection.active = false;
 
@@ -604,7 +722,7 @@ public class FabricImageMapManager {
                 selection.corner1 = null;
                 selection.corner2 = null;
             } else {
-                player.sendSystemMessage(Component.literal("§a[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.selection.success", getSelectionWidth(frames), getSelectionHeight(frames))));
+                player.sendSystemMessage(Component.literal("§a[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.selection.success", getSelectionWidth(player, frames), getSelectionHeight(player, frames))));
             }
         } else {
             // The previous selection already had both corners: start a new one instead of ignoring the click
@@ -614,70 +732,109 @@ public class FabricImageMapManager {
         }
     }
 
+    private float getSelectionYaw(ServerPlayer player) {
+        if (player == null) {
+            return 180F;
+        }
+        PlayerSelection sel = selections.get(player.getUUID());
+        return (sel != null && sel.corner2 != null) ? sel.yaw : player.getYRot();
+    }
+
     public List<ItemFrame> getSelectedFrames(ServerPlayer player, ItemFrame corner1, ItemFrame corner2) {
-        if (corner1 == null || corner2 == null) return Collections.emptyList();
-        if (!corner1.level().equals(corner2.level())) return Collections.emptyList();
+        if (corner1 == null || corner2 == null || !corner1.isAlive() || !corner2.isAlive()) {
+            return Collections.emptyList();
+        }
+        if (!corner1.level().equals(corner2.level())) {
+            return Collections.emptyList();
+        }
+        if (player != null && !corner1.level().equals(player.level())) {
+            return Collections.emptyList();
+        }
+
+        Direction dir = corner1.getDirection();
+        if (!corner2.getDirection().equals(dir)) {
+            return Collections.emptyList();
+        }
+        int plane = FabricMapHelper.project(corner1.getPos(), dir);
+        if (FabricMapHelper.project(corner2.getPos(), dir) != plane) {
+            return Collections.emptyList();
+        }
 
         ServerLevel level = (ServerLevel) corner1.level();
         AABB box = corner1.getBoundingBox().minmax(corner2.getBoundingBox());
 
         List<ItemFrame> frames = level.getEntitiesOfClass(ItemFrame.class, box);
-        Direction dir = corner1.getDirection();
 
-        // Filter by the same item frame direction and skip fixed item frames
-        frames.removeIf(f -> !f.getDirection().equals(dir) || FabricMapHelper.isItemFrameFixed(f));
-
-        // Sort frames from top to bottom, left to right (perspective-based)
-        if (dir.getAxis().isHorizontal()) {
-            frames.sort((f1, f2) -> {
-                BlockPos p1 = f1.getPos();
-                BlockPos p2 = f2.getPos();
-
-                // Highest Y first (top to bottom)
-                if (p1.getY() != p2.getY()) {
-                    return Integer.compare(p2.getY(), p1.getY());
-                }
-
-                // Based on horizontal orientation
-                switch (dir) {
-                    case NORTH:
-                        return Integer.compare(p2.getX(), p1.getX());
-                    case SOUTH:
-                        return Integer.compare(p1.getX(), p2.getX());
-                    case WEST:
-                        return Integer.compare(p1.getZ(), p2.getZ());
-                    case EAST:
-                        return Integer.compare(p2.getZ(), p1.getZ());
-                    default:
-                        return 0;
-                }
-            });
-        } else {
-            // Frames lying on the floor/ceiling (UP/DOWN): rows along Z (north -> south),
-            // columns along X (west -> east), matching a north-up top view.
-            frames.sort((f1, f2) -> {
-                BlockPos p1 = f1.getPos();
-                BlockPos p2 = f2.getPos();
-                if (p1.getZ() != p2.getZ()) {
-                    return Integer.compare(p1.getZ(), p2.getZ());
-                }
-                return Integer.compare(p1.getX(), p2.getX());
-            });
+        // Filter by the same item frame direction/plane and skip fixed or dead item frames
+        frames.removeIf(f -> !f.isAlive()
+                || !f.getDirection().equals(dir)
+                || FabricMapHelper.isItemFrameFixed(f)
+                || FabricMapHelper.project(f.getPos(), dir) != plane);
+        if (frames.isEmpty()) {
+            return Collections.emptyList();
         }
+
+        // Sort frames from top to bottom, left to right using the player's viewing direction on floors/ceilings
+        FabricMapHelper.GridOrientation orient = FabricMapHelper.getGridOrientation(dir, getSelectionYaw(player));
+        Direction rowDir = orient.rowDir();
+        Direction colDir = orient.colDir();
+
+        int minRow = Integer.MAX_VALUE;
+        int maxRow = Integer.MIN_VALUE;
+        int minCol = Integer.MAX_VALUE;
+        int maxCol = Integer.MIN_VALUE;
+        for (ItemFrame f : frames) {
+            BlockPos pos = f.getPos();
+            int r = FabricMapHelper.project(pos, rowDir);
+            int c = FabricMapHelper.project(pos, colDir);
+            if (r < minRow) minRow = r;
+            if (r > maxRow) maxRow = r;
+            if (c < minCol) minCol = c;
+            if (c > maxCol) maxCol = c;
+        }
+
+        int width = maxCol - minCol + 1;
+        int height = maxRow - minRow + 1;
+        if (width <= 0 || height <= 0 || (long) width * height != frames.size()) {
+            return Collections.emptyList();
+        }
+
+        boolean[] seen = new boolean[width * height];
+        for (ItemFrame f : frames) {
+            BlockPos pos = f.getPos();
+            int r = FabricMapHelper.project(pos, rowDir) - minRow;
+            int c = FabricMapHelper.project(pos, colDir) - minCol;
+            if (r < 0 || r >= height || c < 0 || c >= width) {
+                return Collections.emptyList();
+            }
+            int cell = r * width + c;
+            if (seen[cell]) {
+                return Collections.emptyList();
+            }
+            seen[cell] = true;
+        }
+
+        frames.sort((f1, f2) -> {
+            BlockPos p1 = f1.getPos();
+            BlockPos p2 = f2.getPos();
+            int rowCmp = Integer.compare(FabricMapHelper.project(p1, rowDir), FabricMapHelper.project(p2, rowDir));
+            if (rowCmp != 0) {
+                return rowCmp;
+            }
+            return Integer.compare(FabricMapHelper.project(p1, colDir), FabricMapHelper.project(p2, colDir));
+        });
 
         return frames;
     }
 
-    public int getSelectionWidth(List<ItemFrame> frames) {
+    public int getSelectionWidth(ServerPlayer player, List<ItemFrame> frames) {
         if (frames.isEmpty()) return 0;
         ItemFrame first = frames.get(0);
-        boolean horizontal = first.getDirection().getAxis().isHorizontal();
+        FabricMapHelper.GridOrientation orient = FabricMapHelper.getGridOrientation(first.getDirection(), getSelectionYaw(player));
+        int firstRow = FabricMapHelper.project(first.getPos(), orient.rowDir());
         int width = 0;
         for (ItemFrame f : frames) {
-            boolean sameRow = horizontal
-                    ? f.getPos().getY() == first.getPos().getY()
-                    : f.getPos().getZ() == first.getPos().getZ();
-            if (sameRow) {
+            if (FabricMapHelper.project(f.getPos(), orient.rowDir()) == firstRow) {
                 width++;
             } else {
                 break;
@@ -686,16 +843,25 @@ public class FabricImageMapManager {
         return width;
     }
 
-    public int getSelectionHeight(List<ItemFrame> frames) {
+    public int getSelectionHeight(ServerPlayer player, List<ItemFrame> frames) {
         if (frames.isEmpty()) return 0;
-        int width = getSelectionWidth(frames);
-        return frames.size() / width;
+        int width = getSelectionWidth(player, frames);
+        return width > 0 ? frames.size() / width : 0;
+    }
+
+    public int getSelectionWidth(List<ItemFrame> frames) {
+        return getSelectionWidth(null, frames);
+    }
+
+    public int getSelectionHeight(List<ItemFrame> frames) {
+        return getSelectionHeight(null, frames);
     }
 
     public boolean createMap(String name, String url, int width, int height, UUID owner, String dithering, boolean combined, boolean useSelection, ServerPlayer player) {
         ServerLevel overworld = ((ServerLevel) player.level()).getServer().getLevel(Level.OVERWORLD);
 
         List<ItemFrame> selectedFrames = null;
+        int selectedRotation = 0;
         if (useSelection) {
             PlayerSelection sel = selections.get(player.getUUID());
             if (sel == null || sel.corner1 == null || sel.corner2 == null) {
@@ -707,8 +873,9 @@ public class FabricImageMapManager {
                 player.sendSystemMessage(Component.literal("§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.selection.invalid")));
                 return false;
             }
-            width = getSelectionWidth(selectedFrames);
-            height = getSelectionHeight(selectedFrames);
+            width = getSelectionWidth(player, selectedFrames);
+            height = getSelectionHeight(player, selectedFrames);
+            selectedRotation = FabricMapHelper.getGridOrientation(selectedFrames.get(0).getDirection(), sel.yaw).rotation();
         }
 
         if (maps.containsKey(name.toLowerCase())) {
@@ -735,20 +902,14 @@ public class FabricImageMapManager {
             return false;
         }
 
-        // 2. Check URL Whitelist
-        if (ImageFrameMod.instance.isRestrictImageUrl()) {
-            List<String> whitelist = ImageFrameMod.instance.getImageUrlWhitelist();
-            boolean allowed = false;
-            for (String allowedPrefix : whitelist) {
-                if (url.toLowerCase().startsWith(allowedPrefix.toLowerCase())) {
-                    allowed = true;
-                    break;
-                }
-            }
-            if (!allowed) {
-                player.sendSystemMessage(Component.literal("§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.url_restricted")));
-                return false;
-            }
+        // 2. Check URL Scheme & Whitelist
+        if (!isHttpOrHttpsUrl(url)) {
+            player.sendSystemMessage(Component.literal("§c[ImageFrame] Only http:// and https:// URLs are allowed."));
+            return false;
+        }
+        if (!isUrlAllowed(url)) {
+            player.sendSystemMessage(Component.literal("§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.url_restricted")));
+            return false;
         }
 
         // 3. Check PlayerCreationLimit
@@ -785,12 +946,8 @@ public class FabricImageMapManager {
             overworld.setMapData(mapId, savedData);
         }
 
-        // Find next free index for storage subdirectory
-        int nextIndex = 0;
-        File dataFolder = new File(ImageFrameMod.instance.getConfigFolder(), "data");
-        while (new File(dataFolder, String.valueOf(nextIndex)).exists()) {
-            nextIndex++;
-        }
+        // Allocate next free index for storage subdirectory
+        int nextIndex = allocateNextIndex();
 
         FabricImageMap map = new FabricImageMap();
         map.index = nextIndex;
@@ -810,24 +967,37 @@ public class FabricImageMapManager {
 
         // Process image asynchronously
         final List<ItemFrame> finalFrames = selectedFrames;
-        Scheduler.runTaskAsynchronously(null, () -> loadAndProcessImageAsync(map, true, player, finalFrames));
+        final int finalRotation = selectedRotation;
+        Scheduler.runTaskAsynchronously(null, () -> loadAndProcessImageAsync(map, true, player, finalFrames, finalRotation));
         return true;
     }
 
-    private void loadAndProcessImageAsync(FabricImageMap map, boolean isNewCreation, ServerPlayer notifyPlayer, List<ItemFrame> fillFrames) {
+    private void loadAndProcessImageAsync(FabricImageMap map, boolean isNewCreation, ServerPlayer notifyPlayer, List<ItemFrame> fillFrames, int rotation) {
         try {
             // Try loading from local pre-existing files first to avoid re-downloading
             if (!isNewCreation && tryLoadFromLocalFiles(map)) {
                 ImageFrameMod.LOGGER.info("[ImageFrame] Map \"" + map.name + "\" loaded locally (no network download needed).");
-                runSync(() -> applyInitialFrameToMaps(map, null));
+                runSync(() -> {
+                    applyInitialFrameToMaps(map, null);
+                    net.minecraft.server.players.PlayerList pl = playerListSource();
+                    if (map.isAnimated && pl != null) {
+                        updateVisibleMapsCache(pl.getServer());
+                    }
+                });
                 return;
             }
 
-            List<BufferedImage> images = downloadAndProcessFrames(map);
+            List<BufferedImage> images = downloadAndProcessFrames(map, map.url);
+            if (map.deleted) {
+                return;
+            }
 
             if (isNewCreation) {
                 // Save local PNG images for absolute offline parity with Spigot
                 saveLocalPNGFiles(map, images);
+                if (map.deleted) {
+                    return;
+                }
 
                 // Save the final updated data.json with isAnimated and markers properties
                 saveMapData(map);
@@ -835,13 +1005,18 @@ public class FabricImageMapManager {
 
             // World/player mutations must happen on the server thread.
             runSync(() -> {
-                applyInitialFrameToMaps(map, notifyPlayer);
+                if (map.deleted) {
+                    return;
+                }
+                applyInitialFrameToMaps(map, notifyPlayer, true);
 
-                if (isNewCreation && notifyPlayer != null) {
-                    notifyPlayer.sendSystemMessage(Component.literal("§a[ImageFrame] Image map \"" + map.name + "\" created and rendered successfully!"));
+                net.minecraft.server.players.PlayerList pl = playerListSource();
+                ServerPlayer livePlayer = (notifyPlayer != null && pl != null) ? pl.getPlayer(notifyPlayer.getUUID()) : null;
+                if (isNewCreation && livePlayer != null) {
+                    livePlayer.sendSystemMessage(Component.literal("§a[ImageFrame] Image map \"" + map.name + "\" created and rendered successfully!"));
                     // Give maps
                     try {
-                        giveMapsToPlayer(notifyPlayer, map, fillFrames);
+                        giveMapsToPlayer(livePlayer, map, fillFrames, rotation);
                     } catch (Throwable t) {
                         ImageFrameMod.LOGGER.error("[ImageFrame] Map \"" + map.name + "\" was created, but delivering items/filling frames failed: ", t);
                     }
@@ -857,16 +1032,19 @@ public class FabricImageMapManager {
 
         } catch (Exception e) {
             ImageFrameMod.LOGGER.error("[ImageFrame] Error processing image for " + map.name + ": ", e);
-            if (isNewCreation) {
+            if (isNewCreation && !map.deleted) {
                 // Remove map created in error
-                maps.remove(map.name.toLowerCase());
+                map.deleted = true;
+                maps.remove(map.name.toLowerCase(), map);
                 deleteMapFolder(map);
                 refundConsumedEmptyMaps(map, notifyPlayer);
                 if (notifyPlayer != null) {
                     String error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
                     runSync(() -> {
-                        if (playerListSource() != null && playerListSource().getPlayer(notifyPlayer.getUUID()) != null) {
-                            notifyPlayer.sendSystemMessage(Component.literal("§c[ImageFrame] Error downloading/processing image: " + error));
+                        net.minecraft.server.players.PlayerList pl = playerListSource();
+                        ServerPlayer livePlayer = pl != null ? pl.getPlayer(notifyPlayer.getUUID()) : null;
+                        if (livePlayer != null) {
+                            livePlayer.sendSystemMessage(Component.literal("§c[ImageFrame] Error downloading/processing image: " + error));
                         }
                     });
                 }
@@ -881,21 +1059,31 @@ public class FabricImageMapManager {
      * so it can safely run on an async thread.
      */
     private List<BufferedImage> downloadAndProcessFrames(FabricImageMap map) throws Exception {
-        DownloadedImage downloaded = downloadImage(map.url);
-        map.isAnimated = downloaded.animated;
-        map.framesColors = new CopyOnWriteArrayList<>();
-        map.framesDelays = downloaded.delays;
+        return downloadAndProcessFrames(map, map.url);
+    }
 
-        // Process each frame and crop into tiles
+    private List<BufferedImage> downloadAndProcessFrames(FabricImageMap map, String sourceUrl) throws Exception {
+        DownloadedImage downloaded = downloadImage(sourceUrl);
+
+        // Process each frame into local storage first so the animation loop never sees partial frames during refresh
         int targetWidth = map.width * 128;
         int targetHeight = map.height * 128;
         List<BufferedImage> scaledFrames = new ArrayList<>(downloaded.images.size());
+        List<byte[][]> newFramesColors = new ArrayList<>(downloaded.images.size());
 
         for (BufferedImage rawImg : downloaded.images) {
             BufferedImage scaled = scaleTo(rawImg, targetWidth, targetHeight);
             scaledFrames.add(scaled);
             byte[][] frameTilesColors = FabricMapColorPalette.convertImageToTiles(scaled, map.width, map.height, map.dithering);
-            map.framesColors.add(frameTilesColors);
+            newFramesColors.add(frameTilesColors);
+        }
+
+        map.framesDelays = downloaded.delays;
+        map.framesColors = new CopyOnWriteArrayList<>(newFramesColors);
+        map.frameCount = Math.max(1, newFramesColors.size());
+        map.isAnimated = downloaded.animated;
+        if (map.currentFrameIndex >= newFramesColors.size()) {
+            map.currentFrameIndex = 0;
         }
 
         return scaledFrames;
@@ -914,7 +1102,10 @@ public class FabricImageMapManager {
     }
 
     private URLConnection openImageConnection(String url, int timeout) throws Exception {
-        URLConnection conn = new URL(url).openConnection();
+        if (!isHttpOrHttpsUrl(url)) {
+            throw new IllegalArgumentException("Only http:// and https:// URLs are supported.");
+        }
+        URLConnection conn = URI.create(url.trim()).toURL().openConnection();
         conn.setUseCaches(false);
         conn.setDefaultUseCaches(false);
         conn.setRequestProperty("User-Agent", "Mozilla/5.0");
@@ -956,7 +1147,11 @@ public class FabricImageMapManager {
                 }
             }
             if (resolvedUrl != null && !resolvedUrl.trim().isEmpty()) {
-                conn = openImageConnection(resolvedUrl.trim(), timeout);
+                String cleanResolved = resolvedUrl.trim();
+                if (!isUrlAllowed(cleanResolved)) {
+                    throw new Exception("Resolved image URL is restricted or unsupported.");
+                }
+                conn = openImageConnection(cleanResolved, timeout);
                 contentType = conn.getContentType();
             } else {
                 conn = openImageConnection(url, timeout);
@@ -1067,12 +1262,14 @@ public class FabricImageMapManager {
             return;
         }
         runSync(() -> {
-            if (player == null || playerListSource() == null || playerListSource().getPlayer(player.getUUID()) == null) {
+            net.minecraft.server.players.PlayerList pl = playerListSource();
+            ServerPlayer livePlayer = (player != null && pl != null) ? pl.getPlayer(player.getUUID()) : null;
+            if (livePlayer == null) {
                 ImageFrameMod.LOGGER.warn("[ImageFrame] Could not refund " + count + " empty map(s) for failed map \"" + map.name + "\" (player offline or unavailable).");
                 return;
             }
-            FabricMapHelper.giveItemOrDrop(player, new ItemStack(Items.MAP, count));
-            player.sendSystemMessage(Component.literal("§7[ImageFrame] Returned " + count + " empty map(s)."));
+            FabricMapHelper.giveEmptyMapsOrDrop(livePlayer, count);
+            livePlayer.sendSystemMessage(Component.literal("§7[ImageFrame] Returned " + count + " empty map(s)."));
         });
     }
 
@@ -1086,53 +1283,62 @@ public class FabricImageMapManager {
         }
     }
 
+    public void fillItemFrames(ServerPlayer player, List<ItemFrame> frames, FabricImageMap map, int rotation) {
+        if (FabricMapHelper.fillItemFrames(player, frames, map, rotation)) {
+            player.sendSystemMessage(Component.literal("§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.item_frame_occupied")));
+        }
+    }
+
     /**
      * Re-downloads and re-renders an existing image map in place (same name, size and map IDs).
      * Optionally points the map at a new URL. Failed refreshes restore the previous URL.
      */
     public boolean refreshMap(FabricImageMap map, ServerPlayer player, String newUrl) {
-        if (map == null) {
+        if (map == null || map.deleted) {
             return false;
         }
 
-        String previousUrl = map.url;
-        if (newUrl != null && !newUrl.trim().isEmpty()) {
-            String candidate = newUrl.trim();
-            if (ImageFrameMod.instance.isRestrictImageUrl()) {
-                List<String> whitelist = ImageFrameMod.instance.getImageUrlWhitelist();
-                boolean allowed = false;
-                for (String allowedPrefix : whitelist) {
-                    if (candidate.toLowerCase().startsWith(allowedPrefix.toLowerCase())) {
-                        allowed = true;
-                        break;
-                    }
-                }
-                if (!allowed) {
-                    player.sendSystemMessage(Component.literal("§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.url_restricted")));
-                    return false;
-                }
-            }
-            map.url = candidate;
-        }
-
-        if (map.url == null || map.url.trim().isEmpty()) {
+        String targetUrl = (newUrl != null && !newUrl.trim().isEmpty()) ? newUrl.trim() : map.url;
+        if (targetUrl == null || targetUrl.trim().isEmpty()) {
             player.sendSystemMessage(Component.literal("§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.not_an_image_map")));
+            return false;
+        }
+        if (!isHttpOrHttpsUrl(targetUrl)) {
+            player.sendSystemMessage(Component.literal("§c[ImageFrame] Only http:// and https:// URLs are allowed."));
+            return false;
+        }
+        if (!isUrlAllowed(targetUrl)) {
+            player.sendSystemMessage(Component.literal("§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.url_restricted")));
             return false;
         }
 
         player.sendSystemMessage(Component.literal("§e[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.image_map_processing")));
-        Scheduler.runTaskAsynchronously(null, () -> refreshMapAsync(map, player, previousUrl));
+        Scheduler.runTaskAsynchronously(null, () -> refreshMapAsync(map, player, targetUrl));
         return true;
     }
 
-    private void refreshMapAsync(FabricImageMap map, ServerPlayer player, String previousUrl) {
+    private void refreshMapAsync(FabricImageMap map, ServerPlayer player, String targetUrl) {
         try {
-            List<BufferedImage> images = downloadAndProcessFrames(map);
+            List<BufferedImage> images = downloadAndProcessFrames(map, targetUrl);
+            if (map.deleted) {
+                return;
+            }
+            map.url = targetUrl;
             saveLocalPNGFiles(map, images);
+            if (map.deleted) {
+                return;
+            }
             saveMapData(map);
 
             runSync(() -> {
-                applyInitialFrameToMaps(map, player);
+                if (map.deleted) {
+                    return;
+                }
+                applyInitialFrameToMaps(map, player, true);
+                net.minecraft.server.players.PlayerList pl = playerListSource();
+                if (map.isAnimated && pl != null) {
+                    updateVisibleMapsCache(pl.getServer());
+                }
                 notifyPlayerIfOnline(player, "§a[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.image_map_refreshed"));
                 try {
                     com.loohp.imageframe.fabric.network.ImageFrameNetworkHandler.broadcastImageUpdate(map);
@@ -1142,20 +1348,18 @@ public class FabricImageMapManager {
             });
         } catch (Exception e) {
             ImageFrameMod.LOGGER.error("[ImageFrame] Error refreshing image for " + map.name + ": ", e);
-            if (previousUrl != null && !previousUrl.equals(map.url)) {
-                map.url = previousUrl;
-                saveMapData(map);
-            }
             String error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             runSync(() -> notifyPlayerIfOnline(player, "§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.unable_to_load_map") + " (" + error + ")"));
         }
     }
 
     private void notifyPlayerIfOnline(ServerPlayer player, String message) {
-        if (player == null || playerListSource() == null || playerListSource().getPlayer(player.getUUID()) == null) {
+        net.minecraft.server.players.PlayerList pl = playerListSource();
+        ServerPlayer livePlayer = (player != null && pl != null) ? pl.getPlayer(player.getUUID()) : null;
+        if (livePlayer == null) {
             return;
         }
-        player.sendSystemMessage(Component.literal(message));
+        livePlayer.sendSystemMessage(Component.literal(message));
     }
 
     /**
@@ -1185,11 +1389,11 @@ public class FabricImageMapManager {
                 player.sendSystemMessage(Component.literal("§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.selection.invalid")));
                 return false;
             }
-            width = getSelectionWidth(frames);
-            height = getSelectionHeight(frames);
+            width = getSelectionWidth(player, frames);
+            height = getSelectionHeight(player, frames);
             for (ItemFrame frame : frames) {
                 ItemStack item = frame.getItem();
-                MapId id = item.isEmpty() ? null : item.get(net.minecraft.core.component.DataComponents.MAP_ID);
+                MapId id = (!item.isEmpty() && item.is(Items.FILLED_MAP)) ? item.get(net.minecraft.core.component.DataComponents.MAP_ID) : null;
                 if (id == null) {
                     player.sendSystemMessage(Component.literal("§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.invalid_overlay_map")));
                     return false;
@@ -1234,19 +1438,13 @@ public class FabricImageMapManager {
             return false;
         }
 
-        if (ImageFrameMod.instance.isRestrictImageUrl()) {
-            List<String> whitelist = ImageFrameMod.instance.getImageUrlWhitelist();
-            boolean allowed = false;
-            for (String allowedPrefix : whitelist) {
-                if (url.toLowerCase().startsWith(allowedPrefix.toLowerCase())) {
-                    allowed = true;
-                    break;
-                }
-            }
-            if (!allowed) {
-                player.sendSystemMessage(Component.literal("§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.url_restricted")));
-                return false;
-            }
+        if (!isHttpOrHttpsUrl(url)) {
+            player.sendSystemMessage(Component.literal("§c[ImageFrame] Only http:// and https:// URLs are allowed."));
+            return false;
+        }
+        if (!isUrlAllowed(url)) {
+            player.sendSystemMessage(Component.literal("§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.url_restricted")));
+            return false;
         }
 
         int creationLimit = ImageFrameMod.instance.getPlayerCreationLimit(player);
@@ -1267,19 +1465,37 @@ public class FabricImageMapManager {
 
         player.sendSystemMessage(Component.literal("§e[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.image_map_processing")));
 
-        final int overlayWidth = width;
-        final int overlayHeight = height;
-        final UUID owner = player.getUUID();
-        Scheduler.runTaskAsynchronously(null, () -> createOverlayMapAsync(name, url, owner, player, targetMapIds, baseColors, overlayWidth, overlayHeight));
+        FabricImageMap map = new FabricImageMap();
+        map.index = allocateNextIndex();
+        map.name = name;
+        map.url = url;
+        map.width = width;
+        map.height = height;
+        map.mapIds = new ArrayList<>(targetMapIds);
+        map.owner = player.getUUID();
+        map.dithering = "floyd-steinberg";
+        map.isCombined = false;
+        map.creationDate = System.currentTimeMillis();
+        map.isAnimated = false;
+        map.frameCount = 1;
+        maps.put(name.toLowerCase(), map);
+        saveMapData(map);
+
+        Scheduler.runTaskAsynchronously(null, () -> createOverlayMapAsync(map, player, baseColors));
         return true;
     }
 
-    private void createOverlayMapAsync(String name, String url, UUID owner, ServerPlayer player, List<Integer> targetMapIds, byte[][] baseColors, int width, int height) {
+    private void createOverlayMapAsync(FabricImageMap map, ServerPlayer player, byte[][] baseColors) {
         try {
-            DownloadedImage downloaded = downloadImage(url);
+            int width = map.width;
+            int height = map.height;
+            DownloadedImage downloaded = downloadImage(map.url);
+            if (map.deleted) {
+                return;
+            }
             BufferedImage overlay = scaleTo(downloaded.images.get(0), width * 128, height * 128);
 
-            byte[][] tileColors = new byte[targetMapIds.size()][16384];
+            byte[][] tileColors = new byte[map.mapIds.size()][16384];
             BufferedImage composite = new BufferedImage(width * 128, height * 128, BufferedImage.TYPE_INT_ARGB);
 
             for (int y = 0; y < height; y++) {
@@ -1337,35 +1553,25 @@ public class FabricImageMapManager {
                 }
             }
 
-            int nextIndex = 0;
-            File dataFolder = new File(ImageFrameMod.instance.getConfigFolder(), "data");
-            while (new File(dataFolder, String.valueOf(nextIndex)).exists()) {
-                nextIndex++;
+            if (map.deleted) {
+                return;
             }
-
-            FabricImageMap map = new FabricImageMap();
-            map.index = nextIndex;
-            map.name = name;
-            map.url = url;
-            map.width = width;
-            map.height = height;
-            map.mapIds = new ArrayList<>(targetMapIds);
-            map.owner = owner;
-            map.dithering = "floyd-steinberg";
-            map.isCombined = false;
-            map.creationDate = System.currentTimeMillis();
-            map.isAnimated = false;
             map.framesDelays = new ArrayList<>();
             map.framesDelays.add(0);
             map.framesColors = new CopyOnWriteArrayList<>();
             map.framesColors.add(tileColors);
 
-            maps.put(name.toLowerCase(), map);
             saveLocalPNGFiles(map, new ArrayList<>(java.util.Collections.singletonList(composite)));
+            if (map.deleted) {
+                return;
+            }
             saveMapData(map);
 
             runSync(() -> {
-                applyInitialFrameToMaps(map, player);
+                if (map.deleted) {
+                    return;
+                }
+                applyInitialFrameToMaps(map, player, true);
                 notifyPlayerIfOnline(player, "§a[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.image_map_created"));
                 try {
                     com.loohp.imageframe.fabric.network.ImageFrameNetworkHandler.broadcastImageUpdate(map);
@@ -1374,24 +1580,35 @@ public class FabricImageMapManager {
                 }
             });
         } catch (Exception e) {
-            ImageFrameMod.LOGGER.error("[ImageFrame] Error creating overlay map \"" + name + "\": ", e);
-            String error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            runSync(() -> notifyPlayerIfOnline(player, "§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.unable_to_load_map") + " (" + error + ")"));
+            ImageFrameMod.LOGGER.error("[ImageFrame] Error creating overlay map \"" + map.name + "\": ", e);
+            if (!map.deleted) {
+                map.deleted = true;
+                maps.remove(map.name.toLowerCase(), map);
+                deleteMapFolder(map);
+                String error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                runSync(() -> notifyPlayerIfOnline(player, "§c[ImageFrame] " + FabricLanguageManager.getInstance().get("imageframe.messages.unable_to_load_map") + " (" + error + ")"));
+            }
         }
     }
 
+    private void applyInitialFrameToMaps(FabricImageMap map, ServerPlayer playerHint) {
+        applyInitialFrameToMaps(map, playerHint, false);
+    }
+
     /**
-     * Writes the first processed frame into the Minecraft map data.
+     * Writes the first processed frame into the Minecraft map data and optionally
+     * pushes vanilla map packets to connected players immediately.
      * Must run on the server thread (called through {@link #runSync(Runnable)}).
      */
-    private void applyInitialFrameToMaps(FabricImageMap map, ServerPlayer playerHint) {
+    private void applyInitialFrameToMaps(FabricImageMap map, ServerPlayer playerHint, boolean broadcastToPlayers) {
         if (map.framesColors == null || map.framesColors.isEmpty()) {
             return;
         }
 
+        net.minecraft.server.players.PlayerList pl = playerListSource();
         ServerLevel level = playerHint != null ? (ServerLevel) playerHint.level() : null;
-        if (level == null && playerListSource() != null) {
-            level = playerListSource().getServer().getLevel(Level.OVERWORLD);
+        if (level == null && pl != null) {
+            level = pl.getServer().getLevel(Level.OVERWORLD);
         }
         if (level == null) {
             return;
@@ -1400,9 +1617,27 @@ public class FabricImageMapManager {
         byte[][] initialColors = map.framesColors.get(0);
         int tiles = Math.min(map.mapIds.size(), initialColors.length);
         for (int i = 0; i < tiles; i++) {
-            MapItemSavedData savedData = getOrCreateMapData(level, map.mapIds.get(i));
+            int id = map.mapIds.get(i);
+            MapItemSavedData savedData = getOrCreateMapData(level, id);
             FabricMapHelper.setColors(savedData, initialColors[i]);
+            if (broadcastToPlayers && pl != null && initialColors[i] != null && initialColors[i].length == FabricMapHelper.COLOR_ARRAY_LENGTH) {
+                ClientboundMapItemDataPacket packet = FabricMapHelper.createMapPacket(id, initialColors[i], Collections.emptyList());
+                for (ServerPlayer online : pl.getPlayers()) {
+                    FabricMapHelper.sendPacket(online, packet);
+                }
+            }
         }
+    }
+
+    public void sendCurrentFrame(FabricImageMap map) {
+        net.minecraft.server.players.PlayerList pl = playerListSource();
+        if (map == null || pl == null) {
+            return;
+        }
+        if (playerVisibleMapsCache.isEmpty()) {
+            updateVisibleMapsCache(pl.getServer());
+        }
+        updateAnimationMapDataAndSend(map);
     }
 
     /**
@@ -1410,7 +1645,8 @@ public class FabricImageMapManager {
      * the server is not available (e.g. very early startup).
      */
     private void runSync(Runnable task) {
-        net.minecraft.server.MinecraftServer server = playerListSource() != null ? playerListSource().getServer() : null;
+        net.minecraft.server.players.PlayerList pl = playerListSource();
+        net.minecraft.server.MinecraftServer server = pl != null ? pl.getServer() : null;
         if (server != null) {
             server.execute(task);
         } else {
@@ -1418,24 +1654,10 @@ public class FabricImageMapManager {
         }
     }
 
-    private void giveMapsToPlayer(ServerPlayer player, FabricImageMap map, List<ItemFrame> fillFrames) {
+    private void giveMapsToPlayer(ServerPlayer player, FabricImageMap map, List<ItemFrame> fillFrames, int rotation) {
         // Spigot parity: combined mode takes precedence over selection filling
         if (map.isCombined) {
-            ItemStack combinedItem = new ItemStack(Items.FILLED_MAP);
-            combinedItem.set(net.minecraft.core.component.DataComponents.MAP_ID, new MapId(map.mapIds.get(0)));
-            combinedItem.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME, Component.literal("§6Combined: " + map.name));
-
-            // Add lore indicating the size
-            List<Component> lore = new ArrayList<>();
-            lore.add(Component.literal("§7" + FabricLanguageManager.getInstance().get("imageframe.settings.combined_map_item.lore.1", map.width, map.height)));
-            lore.add(Component.literal("§8ImageID: " + map.index));
-            lore.add(Component.literal("§8Size: " + map.width + "x" + map.height));
-            combinedItem.set(net.minecraft.core.component.DataComponents.LORE, new net.minecraft.world.item.component.ItemLore(lore));
-
-            // Custom metadata in NBT
-            com.loohp.imageframe.objectholders.CombinedMapItemInfo info = new com.loohp.imageframe.objectholders.CombinedMapItemInfo(map.index);
-            FabricMapHelper.withCombinedMapItemInfo(combinedItem, info);
-
+            ItemStack combinedItem = FabricMapHelper.createCombinedMapItem(map);
             FabricMapHelper.giveItemOrDrop(player, combinedItem);
             player.sendSystemMessage(Component.literal("§a[ImageFrame] Image maps have been added to your inventory."));
             return;
@@ -1443,7 +1665,7 @@ public class FabricImageMapManager {
 
         // Link item frames if selection was used
         if (fillFrames != null && !fillFrames.isEmpty()) {
-            fillItemFrames(player, fillFrames, map);
+            fillItemFrames(player, fillFrames, map, rotation);
             return;
         }
 
@@ -1546,10 +1768,11 @@ public class FabricImageMapManager {
     }
 
     private void updateAnimationMapDataAndSend(FabricImageMap map) {
-        if (playerListSource() == null) return;
+        net.minecraft.server.players.PlayerList pl = playerListSource();
+        if (pl == null) return;
 
         // Find overworld
-        ServerLevel overworld = playerListSource().getServer().getLevel(Level.OVERWORLD);
+        ServerLevel overworld = pl.getServer().getLevel(Level.OVERWORLD);
         if (overworld == null) return;
 
         int frameIndex = map.currentFrameIndex;
@@ -1569,7 +1792,7 @@ public class FabricImageMapManager {
 
             // Send the packet only to players who are watching this map
             ClientboundMapItemDataPacket packet = FabricMapHelper.createMapPacket(id, frameColors[i], null);
-            for (ServerPlayer player : playerListSource().getPlayers()) {
+            for (ServerPlayer player : pl.getPlayers()) {
                 if (disableBedrock && ImageFrameMod.instance.isBedrockPlayer(player.getUUID())) {
                     continue;
                 }
@@ -1588,9 +1811,17 @@ public class FabricImageMapManager {
         return playerListSource;
     }
 
-    private static net.minecraft.server.players.PlayerList playerListSource;
+    private static volatile net.minecraft.server.players.PlayerList playerListSource;
     public static void setPlayerListSource(net.minecraft.server.players.PlayerList source) {
         playerListSource = source;
+    }
+
+    public static void onServerStopping() {
+        playerListSource = null;
+        if (instance != null) {
+            instance.selections.clear();
+            instance.playerVisibleMapsCache.clear();
+        }
     }
 
     /**

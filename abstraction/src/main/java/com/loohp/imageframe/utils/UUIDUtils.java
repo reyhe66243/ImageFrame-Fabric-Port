@@ -34,7 +34,7 @@ public class UUIDUtils {
     public static int[] toIntArray(UUID uuid) {
         long high = uuid.getMostSignificantBits();
         long low = uuid.getLeastSignificantBits();
-        return new int[] {(int) (high >>> 32), (int) high, (int) (high >>> low), (int) low};
+        return new int[] {(int) (high >>> 32), (int) high, (int) (low >>> 32), (int) low};
     }
 
 }

@@ -120,7 +120,9 @@ public class ImageFrameNetworkHandler {
         int frameIndex = 0;
 
         if (map.isAnimated) {
-            numFrames = map.framesColors != null ? map.framesColors.size() : 1;
+            numFrames = (map.framesColors != null && !map.framesColors.isEmpty())
+                    ? map.framesColors.size()
+                    : Math.max(1, map.frameCount);
             frameIndex = (reqFrameIndex >= 0 && reqFrameIndex < numFrames) ? reqFrameIndex : map.currentFrameIndex;
             pngFilename = (tileIndex * numFrames + frameIndex) + ".png";
         } else {
@@ -191,6 +193,10 @@ public class ImageFrameNetworkHandler {
                 }
             }
         }
+    }
+
+    public static void clearSessionState() {
+        hdClients.clear();
     }
 
     /**

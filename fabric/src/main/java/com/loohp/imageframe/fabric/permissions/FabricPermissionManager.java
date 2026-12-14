@@ -1,16 +1,18 @@
 package com.loohp.imageframe.fabric.permissions;
 
 import net.fabricmc.fabric.api.permission.v1.PermissionContextOwner;
+import net.fabricmc.fabric.api.permission.v1.PermissionPredicates;
 import net.minecraft.commands.CommandSourceStack;
-import net.minecraft.commands.Commands;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.server.permissions.PermissionCheck;
 import net.minecraft.server.permissions.PermissionLevel;
+import net.minecraft.server.permissions.PermissionSet;
+import net.minecraft.server.permissions.Permissions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 
 public class FabricPermissionManager {
 
@@ -49,14 +51,25 @@ public class FabricPermissionManager {
         return Identifier.fromNamespaceAndPath("imageframe", permission);
     }
 
-    private static PermissionCheck getVanillaCheck(int defaultOpLevel) {
+    private static boolean checkVanillaOpLevel(PermissionSet permissions, int defaultOpLevel) {
         return switch (defaultOpLevel) {
-            case 0 -> Commands.LEVEL_ALL;
-            case 1 -> Commands.LEVEL_MODERATORS;
-            case 2 -> Commands.LEVEL_GAMEMASTERS;
-            case 3 -> Commands.LEVEL_ADMINS;
-            default -> Commands.LEVEL_OWNERS;
+            case 0 -> true;
+            case 1 -> permissions.hasPermission(Permissions.COMMANDS_MODERATOR);
+            case 2 -> permissions.hasPermission(Permissions.COMMANDS_GAMEMASTER);
+            case 3 -> permissions.hasPermission(Permissions.COMMANDS_ADMIN);
+            default -> defaultOpLevel < 0 || permissions.hasPermission(Permissions.COMMANDS_OWNER);
         };
+    }
+
+    /**
+     * Returns a Brigadier requirement predicate compatible with MC 26.4's CommandBox
+     * as well as MC 26.1.2-26.3.
+     */
+    @SuppressWarnings("unchecked")
+    public static Predicate<CommandSourceStack> require(String permission, int defaultOpLevel) {
+        Identifier id = toIdentifier(permission);
+        PermissionLevel level = PermissionLevel.byId(Math.max(0, Math.min(defaultOpLevel, 4)));
+        return (Predicate<CommandSourceStack>) (Predicate<?>) PermissionPredicates.require(id, level);
     }
 
     /**
@@ -77,7 +90,7 @@ public class FabricPermissionManager {
                 warnProviderFailure(permission, t);
             }
         }
-        return getVanillaCheck(defaultOpLevel).check(source.permissions());
+        return checkVanillaOpLevel(source.permissions(), defaultOpLevel);
     }
 
     /**
@@ -93,7 +106,7 @@ public class FabricPermissionManager {
                 warnProviderFailure(permission, t);
             }
         }
-        return getVanillaCheck(defaultOpLevel).check(player.permissions());
+        return checkVanillaOpLevel(player.permissions(), defaultOpLevel);
     }
 
     private static void warnProviderFailure(String permission, Throwable t) {

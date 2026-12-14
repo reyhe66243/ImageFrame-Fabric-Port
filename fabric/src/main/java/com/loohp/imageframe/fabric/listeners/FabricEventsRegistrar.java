@@ -5,12 +5,10 @@ import com.loohp.imageframe.fabric.FabricImageMapManager.FabricImageMap;
 import com.loohp.imageframe.fabric.ImageFrameMod;
 import com.loohp.imageframe.fabric.nms.FabricMapHelper;
 import com.loohp.imageframe.objectholders.CombinedMapItemInfo;
-import com.loohp.imageframe.objectholders.FilledMapItemInfo;
 import com.loohp.imageframe.utils.UUIDUtils;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
-import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
@@ -21,7 +19,6 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.level.saveddata.maps.MapId;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -64,14 +61,17 @@ public class FabricEventsRegistrar {
     private static final Map<UUID, BrokenFrameInfo> brokenFrames = new ConcurrentHashMap<>();
     private static final Map<UUID, CloudState> activeClouds = new ConcurrentHashMap<>();
 
+    private static final long BROKEN_FRAME_TTL_MS = 2000L;
+
     public static void registerBrokenInvisibleFrame(UUID uuid, double x, double y, double z) {
+        long now = System.currentTimeMillis();
+        brokenFrames.entrySet().removeIf(e -> now - e.getValue().time >= BROKEN_FRAME_TTL_MS);
         brokenFrames.put(uuid, new BrokenFrameInfo(x, y, z));
-        new java.util.Timer().schedule(new java.util.TimerTask() {
-            @Override
-            public void run() {
-                brokenFrames.remove(uuid);
-            }
-        }, 2000L);
+    }
+
+    public static void clearSessionState() {
+        brokenFrames.clear();
+        activeClouds.clear();
     }
 
     public static void register() {
@@ -96,7 +96,7 @@ public class FabricEventsRegistrar {
                 // Placement of Combined maps (supports both modern FILLED_MAP and legacy PAPER items)
                 if (!handItem.isEmpty()) {
                     CombinedMapItemInfo combInfo = FabricMapHelper.getCombinedMapItemInfo(handItem);
-                    if (combInfo != null) {
+                    if (combInfo != null && !combInfo.hasPlacement()) {
                         FabricImageMap map = FabricImageMapManager.getInstance().getMaps().values().stream()
                             .filter(m -> m.index == combInfo.getImageMapIndex())
                             .findFirst()
@@ -137,18 +137,6 @@ public class FabricEventsRegistrar {
 
                 if (FabricMapHelper.isItemFrameFixed(itemFrame)) {
                     return InteractionResult.PASS;
-                }
-
-                // Break linked combined frames
-                if (!frameItem.isEmpty() && frameItem.is(Items.FILLED_MAP)) {
-                    net.minecraft.world.item.component.CustomData frameData = frameItem.get(net.minecraft.core.component.DataComponents.CUSTOM_DATA);
-                    if (frameData != null) {
-                        net.minecraft.nbt.CompoundTag fTag = frameData.copyTag();
-                        if (fTag.contains(CombinedMapItemInfo.PLACEMENT_UUID_KEY)) {
-                            handleCombinedBreak(serverPlayer, itemFrame, frameItem);
-                            return InteractionResult.SUCCESS;
-                        }
-                    }
                 }
 
                 // Break or remove invisible item frames
@@ -199,12 +187,18 @@ public class FabricEventsRegistrar {
                 if (!stack.isEmpty() && (stack.is(Items.ITEM_FRAME) || stack.is(Items.GLOW_ITEM_FRAME))) {
                     if (!FabricImageMapManager.isInvisibleItemFrame(stack)) {
                         long now = System.currentTimeMillis();
-                        for (Map.Entry<UUID, BrokenFrameInfo> entry : brokenFrames.entrySet()) {
+                        Iterator<Map.Entry<UUID, BrokenFrameInfo>> brokenIt = brokenFrames.entrySet().iterator();
+                        while (brokenIt.hasNext()) {
+                            Map.Entry<UUID, BrokenFrameInfo> entry = brokenIt.next();
                             BrokenFrameInfo info = entry.getValue();
-                            if (now - info.time < 2000 && itemEntity.distanceToSqr(info.x, info.y, info.z) < 2.25) {
+                            if (now - info.time >= BROKEN_FRAME_TTL_MS) {
+                                brokenIt.remove();
+                                continue;
+                            }
+                            if (itemEntity.distanceToSqr(info.x, info.y, info.z) < 2.25) {
                                 ItemStack invisibleStack = FabricMapHelper.withInvisibleItemFrameMeta(stack);
                                 itemEntity.setItem(invisibleStack);
-                                brokenFrames.remove(entry.getKey());
+                                brokenIt.remove();
                                 break;
                             }
                         }
@@ -280,6 +274,11 @@ public class FabricEventsRegistrar {
             if (server.getTickCount() % 5 == 0 && FabricImageMapManager.getInstance().hasAnimatedMaps()) {
                 FabricImageMapManager.getInstance().updateVisibleMapsCache(server);
             }
+        });
+
+        // Event 6: Clean up per-player selection state on disconnect
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+            FabricImageMapManager.getInstance().clearSelection(handler.getPlayer().getUUID());
         });
     }
 
@@ -431,7 +430,7 @@ public class FabricEventsRegistrar {
     private static ItemFrame getItemFrameAt(ServerLevel world, BlockPos pos, Direction facing) {
         net.minecraft.world.phys.AABB box = new net.minecraft.world.phys.AABB(pos);
         for (ItemFrame frame : world.getEntitiesOfClass(ItemFrame.class, box)) {
-            if (frame.getDirection() == facing) {
+            if (frame.getDirection() == facing && frame.getPos().equals(pos)) {
                 return frame;
             }
         }
@@ -440,21 +439,13 @@ public class FabricEventsRegistrar {
 
     private static boolean placeCombinedMap(ServerPlayer player, ItemFrame originFrame, FabricImageMap map) {
         Direction facing = originFrame.getDirection();
+        float yaw = player.getYRot();
 
-        // Spigot parity: support walls, floors (UP) and ceilings (DOWN)
-        Direction rowDir; // direction rows advance (top -> bottom of the image)
-        Direction colDir; // direction columns advance (left -> right of the image)
-        if (facing.getAxis().isHorizontal()) {
-            rowDir = Direction.DOWN;
-            colDir = facing.getCounterClockWise();
-        } else {
-            Direction viewDir = Direction.fromYRot(player.getYRot());
-            if (viewDir.getAxis().isVertical()) {
-                viewDir = Direction.NORTH;
-            }
-            colDir = viewDir.getClockWise();
-            rowDir = facing == Direction.UP ? viewDir.getOpposite() : viewDir;
-        }
+        // Spigot parity: support walls, floors (UP) and ceilings (DOWN) with matching rotation
+        FabricMapHelper.GridOrientation orientation = FabricMapHelper.getGridOrientation(facing, yaw);
+        Direction rowDir = orientation.rowDir(); // direction rows advance (top -> bottom of the image)
+        Direction colDir = orientation.colDir(); // direction columns advance (left -> right of the image)
+        int rotation = orientation.rotation();
 
         ServerLevel level = (ServerLevel) player.level();
 
@@ -494,7 +485,6 @@ public class FabricEventsRegistrar {
         }
 
         UUID placementUuid = UUID.randomUUID();
-        float yaw = player.getYRot();
 
         for (int y = 0; y < map.height; y++) {
             for (int x = 0; x < map.width; x++) {
@@ -506,6 +496,10 @@ public class FabricEventsRegistrar {
                 FabricMapHelper.withCombinedMapItemInfo(mapItem, combinedInfo);
 
                 frame.setItem(mapItem);
+                frame.setRotation(rotation);
+                if (FabricImageMapManager.getInstance().isInvisibleFrame(frame.getUUID())) {
+                    FabricImageMapManager.getInstance().updateInvisibleItemFrame(frame);
+                }
             }
         }
 
@@ -513,27 +507,32 @@ public class FabricEventsRegistrar {
         return true;
     }
 
-    private static void handleCombinedBreak(ServerPlayer player, ItemFrame brokenFrame, ItemStack mapItem) {
+    public static ItemStack handleCombinedFrameDrop(ItemFrame brokenFrame, ServerLevel world, ItemStack mapItem) {
+        if (mapItem == null || mapItem.isEmpty() || !mapItem.is(Items.FILLED_MAP)) {
+            return mapItem;
+        }
         net.minecraft.world.item.component.CustomData customData = mapItem.get(net.minecraft.core.component.DataComponents.CUSTOM_DATA);
-        if (customData == null) return;
+        if (customData == null) {
+            return mapItem;
+        }
         net.minecraft.nbt.CompoundTag tag = customData.copyTag();
+        if (!tag.contains(CombinedMapItemInfo.PLACEMENT_UUID_KEY)) {
+            return mapItem;
+        }
         Optional<int[]> optUuid = tag.getIntArray(CombinedMapItemInfo.PLACEMENT_UUID_KEY);
-        if (optUuid.isEmpty()) return;
+        if (optUuid.isEmpty() || optUuid.get().length != 4) {
+            return mapItem;
+        }
 
         UUID placementUuid = UUIDUtils.fromIntArray(optUuid.get());
         int mapIndex = tag.getInt(CombinedMapItemInfo.KEY).orElse(-1);
 
-        FabricImageMap map = FabricImageMapManager.getInstance().getMaps().values().stream()
-            .filter(m -> m.index == mapIndex)
-            .findFirst()
-            .orElse(null);
-        if (map == null) return;
+        FabricImageMapManager manager = FabricImageMapManager.getInstance();
+        FabricImageMap map = manager.getMapByIndex(mapIndex);
+        double searchRadius = (map != null ? Math.max(map.width, map.height) : 16) + 2.0;
 
-        ServerLevel world = (ServerLevel) brokenFrame.level();
-        List<ItemFrame> linkedFrames = new ArrayList<>();
-        double searchRadius = Math.max(map.width, map.height) + 2.0;
         for (ItemFrame frame : world.getEntitiesOfClass(ItemFrame.class, brokenFrame.getBoundingBox().inflate(searchRadius))) {
-            if (FabricMapHelper.isItemFrameFixed(frame)) {
+            if (frame == brokenFrame || FabricMapHelper.isItemFrameFixed(frame)) {
                 continue;
             }
             ItemStack item = frame.getItem();
@@ -542,33 +541,32 @@ public class FabricEventsRegistrar {
                 if (frameData != null) {
                     net.minecraft.nbt.CompoundTag fTag = frameData.copyTag();
                     Optional<int[]> optFrameUuid = fTag.getIntArray(CombinedMapItemInfo.PLACEMENT_UUID_KEY);
-                    if (optFrameUuid.isPresent()) {
+                    if (optFrameUuid.isPresent() && optFrameUuid.get().length == 4) {
                         UUID fUuid = UUIDUtils.fromIntArray(optFrameUuid.get());
                         if (placementUuid.equals(fUuid)) {
-                            linkedFrames.add(frame);
+                            frame.setItem(ItemStack.EMPTY);
+                            if (manager.isInvisibleFrame(frame.getUUID())) {
+                                manager.updateInvisibleItemFrame(frame);
+                            }
                         }
                     }
                 }
             }
         }
 
-        for (ItemFrame frame : linkedFrames) {
-            frame.setItem(ItemStack.EMPTY);
+        return map != null ? FabricMapHelper.createCombinedMapItem(map) : ItemStack.EMPTY;
+    }
+
+    public static ItemStack handleCombinedFramePick(ItemStack picked) {
+        if (picked == null || picked.isEmpty() || !picked.is(Items.FILLED_MAP)) {
+            return null;
         }
-
-        ItemStack combinedItem = new ItemStack(Items.FILLED_MAP);
-        combinedItem.set(net.minecraft.core.component.DataComponents.MAP_ID, new MapId(map.mapIds.get(0)));
-        combinedItem.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME, Component.literal("§6ImageMap: " + map.name));
-        List<Component> lore = new ArrayList<>();
-        lore.add(Component.literal("§7" + com.loohp.imageframe.fabric.language.FabricLanguageManager.getInstance().get("imageframe.settings.combined_map_item.lore.1", map.width, map.height)));
-        lore.add(Component.literal("§8ImageID: " + map.index));
-        lore.add(Component.literal("§8Size: " + map.width + "x" + map.height));
-        combinedItem.set(net.minecraft.core.component.DataComponents.LORE, new net.minecraft.world.item.component.ItemLore(lore));
-        
-        CombinedMapItemInfo info = new CombinedMapItemInfo(map.index);
-        FabricMapHelper.withCombinedMapItemInfo(combinedItem, info);
-
-        brokenFrame.spawnAtLocation((ServerLevel) brokenFrame.level(), combinedItem);
+        CombinedMapItemInfo info = FabricMapHelper.getCombinedMapItemInfo(picked);
+        if (info == null || !info.hasPlacement()) {
+            return null;
+        }
+        FabricImageMap map = FabricImageMapManager.getInstance().getMapByIndex(info.getImageMapIndex());
+        return map != null ? FabricMapHelper.createCombinedMapItem(map) : null;
     }
 }
 

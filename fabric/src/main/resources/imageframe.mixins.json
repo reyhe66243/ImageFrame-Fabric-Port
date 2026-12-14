@@ -9,6 +9,9 @@
   "overwrites": {
     "requireAnnotations": true
   },
+  "mixins": [
+    "ItemFrameMixin"
+  ],
   "client": [
     "ClientTooltipComponentMixin",
     "ItemMixin",

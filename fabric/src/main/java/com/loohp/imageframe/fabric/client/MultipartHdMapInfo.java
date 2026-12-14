@@ -14,16 +14,24 @@ public class MultipartHdMapInfo {
     private final AtomicInteger lastIndex;
     private final int frameIndex;
     private final int totalFrames;
+    private final long sessionId;
+    private final int mapGeneration;
 
     public MultipartHdMapInfo() {
-        this(0, 1);
+        this(0, 1, 0L, 0);
     }
 
     public MultipartHdMapInfo(int frameIndex, int totalFrames) {
+        this(frameIndex, totalFrames, 0L, 0);
+    }
+
+    public MultipartHdMapInfo(int frameIndex, int totalFrames, long sessionId, int mapGeneration) {
         this.buffer = new Int2ObjectArrayMap<>();
         this.lastIndex = new AtomicInteger(0);
         this.frameIndex = frameIndex;
         this.totalFrames = totalFrames;
+        this.sessionId = sessionId;
+        this.mapGeneration = mapGeneration;
     }
 
     public int getFrameIndex() {
@@ -32,6 +40,14 @@ public class MultipartHdMapInfo {
 
     public int getTotalFrames() {
         return totalFrames;
+    }
+
+    public long getSessionId() {
+        return sessionId;
+    }
+
+    public int getMapGeneration() {
+        return mapGeneration;
     }
 
     public void put(int index, byte[] data) {

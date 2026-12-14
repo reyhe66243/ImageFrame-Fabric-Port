@@ -5,8 +5,9 @@ import com.loohp.imageframe.fabric.ImageFrameMod;
 import com.loohp.imageframe.objectholders.CombinedMapItemInfo;
 import com.loohp.imageframe.objectholders.FilledMapItemInfo;
 import com.loohp.imageframe.utils.UUIDUtils;
-import net.kyori.adventure.key.Key;
 import net.minecraft.ChatFormatting;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponentPatch;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.nbt.CompoundTag;
@@ -15,15 +16,12 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundMapItemDataPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.syncher.SynchedEntityData;
-import net.minecraft.resources.ResourceKey;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.item.component.ItemLore;
-import net.minecraft.world.level.Level;
 import net.minecraft.world.level.saveddata.maps.MapDecoration;
 import net.minecraft.world.level.saveddata.maps.MapId;
 import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
@@ -105,24 +103,6 @@ public class FabricMapHelper {
 
     public static void sendPacket(ServerPlayer player, Packet<?> packet) {
         player.connection.send(packet);
-    }
-
-    public static Key getWorldNamespacedKey(ServerLevel serverLevel) {
-        try {
-            ResourceKey<Level> dimension = serverLevel.dimension();
-            // Resolve ResourceKey location using reflection to be robust against all Yarn/Mojang mappings
-            Object loc;
-            try {
-                loc = dimension.getClass().getMethod("location").invoke(dimension);
-            } catch (NoSuchMethodException e) {
-                loc = dimension.getClass().getMethod("getValue").invoke(dimension);
-            }
-            String namespace = (String) loc.getClass().getMethod("getNamespace").invoke(loc);
-            String path = (String) loc.getClass().getMethod("getPath").invoke(loc);
-            return Key.key(namespace, path);
-        } catch (Exception e) {
-            throw new RuntimeException(e);
-        }
     }
 
     @SuppressWarnings("OptionalGetWithoutIsPresent")
@@ -241,6 +221,31 @@ public class FabricMapHelper {
         }
     }
 
+    public static void giveEmptyMapsOrDrop(ServerPlayer player, int count) {
+        int maxStack = Items.MAP.getDefaultMaxStackSize();
+        int remaining = count;
+        while (remaining > 0) {
+            int batch = Math.min(remaining, maxStack);
+            giveItemOrDrop(player, new ItemStack(Items.MAP, batch));
+            remaining -= batch;
+        }
+    }
+
+    public static ItemStack createCombinedMapItem(FabricImageMap map) {
+        ItemStack combinedItem = new ItemStack(Items.FILLED_MAP);
+        if (map.mapIds != null && !map.mapIds.isEmpty()) {
+            combinedItem.set(DataComponents.MAP_ID, new MapId(map.mapIds.get(0)));
+        }
+        combinedItem.set(DataComponents.CUSTOM_NAME, Component.literal("§6ImageMap: " + map.name));
+        List<Component> lore = new ArrayList<>();
+        lore.add(Component.literal("§7" + com.loohp.imageframe.fabric.language.FabricLanguageManager.getInstance().get("imageframe.settings.combined_map_item.lore.1", map.width, map.height)));
+        lore.add(Component.literal("§8ImageID: " + map.index));
+        lore.add(Component.literal("§8Size: " + map.width + "x" + map.height));
+        combinedItem.set(DataComponents.LORE, new ItemLore(lore));
+        withCombinedMapItemInfo(combinedItem, new CombinedMapItemInfo(map.index));
+        return combinedItem;
+    }
+
     public static ItemStack createMapItem(FabricImageMap map, int tileIndex) {
         ItemStack mapItem = new ItemStack(Items.FILLED_MAP);
         mapItem.set(DataComponents.MAP_ID, new MapId(map.mapIds.get(tileIndex)));
@@ -260,6 +265,45 @@ public class FabricMapHelper {
         return mapItem;
     }
 
+    public record GridOrientation(Direction colDir, Direction rowDir, int rotation) {
+    }
+
+    /**
+     * Computes grid column/row directions and ItemFrame map rotation (0..3)
+     * so placed tiles match the player's viewing direction on walls, floors, and ceilings.
+     */
+    public static GridOrientation getGridOrientation(Direction facing, float playerYaw) {
+        if (facing.getAxis().isHorizontal()) {
+            return new GridOrientation(facing.getCounterClockWise(), Direction.DOWN, 0);
+        }
+        Direction viewDir = Direction.fromYRot(playerYaw);
+        if (viewDir.getAxis().isVertical()) {
+            viewDir = Direction.NORTH;
+        }
+        Direction colDir = viewDir.getClockWise();
+        if (facing == Direction.UP) {
+            int rotation = switch (viewDir) {
+                case EAST -> 1;
+                case SOUTH -> 2;
+                case WEST -> 3;
+                default -> 0;
+            };
+            return new GridOrientation(colDir, viewDir.getOpposite(), rotation);
+        } else {
+            int rotation = switch (viewDir) {
+                case EAST -> 3;
+                case SOUTH -> 2;
+                case WEST -> 1;
+                default -> 0;
+            };
+            return new GridOrientation(colDir, viewDir, rotation);
+        }
+    }
+
+    public static int project(BlockPos pos, Direction dir) {
+        return pos.getX() * dir.getStepX() + pos.getY() * dir.getStepY() + pos.getZ() * dir.getStepZ();
+    }
+
     /**
      * Fills empty item frames with the given map's tiles.
      * Spigot parity: fixed or occupied frames are left untouched and their map item is given to the player instead.
@@ -267,18 +311,27 @@ public class FabricMapHelper {
      * @return true if at least one frame was already occupied or fixed
      */
     public static boolean fillItemFrames(ServerPlayer player, List<ItemFrame> frames, FabricImageMap map) {
+        int rotation = frames.isEmpty() ? 0 : getGridOrientation(frames.get(0).getDirection(), player.getYRot()).rotation();
+        return fillItemFrames(player, frames, map, rotation);
+    }
+
+    public static boolean fillItemFrames(ServerPlayer player, List<ItemFrame> frames, FabricImageMap map, int rotation) {
         boolean occupiedFound = false;
         int tiles = Math.min(frames.size(), map.mapIds.size());
         for (int i = 0; i < tiles; i++) {
             ItemFrame frame = frames.get(i);
             ItemStack mapItem = createMapItem(map, i);
 
-            if (isItemFrameFixed(frame) || !frame.getItem().isEmpty()) {
+            if (!frame.isAlive() || isItemFrameFixed(frame) || !frame.getItem().isEmpty()) {
                 giveItemOrDrop(player, mapItem);
                 occupiedFound = true;
                 continue;
             }
             frame.setItem(mapItem);
+            frame.setRotation(rotation);
+            if (com.loohp.imageframe.fabric.FabricImageMapManager.getInstance().isInvisibleFrame(frame.getUUID())) {
+                com.loohp.imageframe.fabric.FabricImageMapManager.getInstance().updateInvisibleItemFrame(frame);
+            }
         }
         return occupiedFound;
     }
@@ -297,12 +350,16 @@ public class FabricMapHelper {
             ItemStack mapItem = new ItemStack(Items.FILLED_MAP);
             mapItem.set(DataComponents.MAP_ID, new MapId(mapIds.get(i)));
 
-            if (isItemFrameFixed(frame) || !frame.getItem().isEmpty()) {
+            if (!frame.isAlive() || isItemFrameFixed(frame) || !frame.getItem().isEmpty()) {
                 giveItemOrDrop(player, mapItem);
                 occupiedFound = true;
                 continue;
             }
             frame.setItem(mapItem);
+            frame.setRotation(getGridOrientation(frame.getDirection(), player.getYRot()).rotation());
+            if (com.loohp.imageframe.fabric.FabricImageMapManager.getInstance().isInvisibleFrame(frame.getUUID())) {
+                com.loohp.imageframe.fabric.FabricImageMapManager.getInstance().updateInvisibleItemFrame(frame);
+            }
         }
         return occupiedFound;
     }

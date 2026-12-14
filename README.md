@@ -28,10 +28,9 @@ Use this exact same mod JAR on both the server and client. Do not use the origin
 
 ### Mod Compatibility & Optimization Notes
 
-If you use **ImmediatelyFast**, you must disable its map atlas optimization feature:
-*   Set `"map_atlas_generation": false` inside your `config/immediatelyfast.json` file.
+If you use **ImmediatelyFast**, ImageFrame automatically disables `map_atlas_generation` in memory on startup so HD maps render properly while ImmediatelyFast keeps its remaining optimizations active.
+*   If you still notice cropped/low-resolution map tiles with another fork or config override, set `"map_atlas_generation": false` manually inside `config/immediatelyfast.json`.
 *   **Reason:** ImmediatelyFast's `map_atlas_generation` forces all map textures into a low-resolution 128x128 atlas, which overrides and crops HD textures. Disabling `map_atlas_generation` allows ImageFrame to render in full HD while ImmediatelyFast continues optimizing 99% of your other graphics performance (fonts, HUD, signs, GUI, buffers).
-*   This mod includes automatic detection logic to attempt disabling this setting at launch.
 ---
 
 ### Configuration & Permissions

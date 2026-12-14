@@ -10,6 +10,7 @@ public class FabricMapColorPalette {
     private static final int[] R = new int[256];
     private static final int[] G = new int[256];
     private static final int[] B = new int[256];
+    private static final byte[] COLOR_LUT = new byte[64 * 64 * 64];
 
     static {
         // Inicializar dinámicamente desde net.minecraft.world.level.material.MapColor
@@ -56,14 +57,24 @@ public class FabricMapColorPalette {
                 G[i] = 0;
                 B[i] = 0;
             }
+            Arrays.fill(COLOR_LUT, (byte) 4);
+        } else {
+            // Precompute 6-bit-per-channel RGB lookup table for O(1) color quantization
+            for (int ri = 0; ri < 64; ri++) {
+                int cr = (ri << 2) | (ri >> 4);
+                for (int gi = 0; gi < 64; gi++) {
+                    int cg = (gi << 2) | (gi >> 4);
+                    int baseIdx = (ri << 12) | (gi << 6);
+                    for (int bi = 0; bi < 64; bi++) {
+                        int cb = (bi << 2) | (bi >> 4);
+                        COLOR_LUT[baseIdx | bi] = computeClosestColorIndex(cr, cg, cb);
+                    }
+                }
+            }
         }
     }
 
-    public static byte getClosestColorIndex(int r, int g, int b, int a) {
-        if (a < 128) {
-            return 0; // Transparente
-        }
-
+    private static byte computeClosestColorIndex(int r, int g, int b) {
         int bestIndex = 4; // Comenzamos en 4 porque 0-3 son transparente o negro
         int bestDist = Integer.MAX_VALUE;
 
@@ -79,6 +90,16 @@ public class FabricMapColorPalette {
         }
 
         return (byte) bestIndex;
+    }
+
+    public static byte getClosestColorIndex(int r, int g, int b, int a) {
+        if (a < 128) {
+            return 0; // Transparente
+        }
+        int ri = (r < 0 ? 0 : Math.min(r, 255)) >> 2;
+        int gi = (g < 0 ? 0 : Math.min(g, 255)) >> 2;
+        int bi = (b < 0 ? 0 : Math.min(b, 255)) >> 2;
+        return COLOR_LUT[(ri << 12) | (gi << 6) | bi];
     }
 
     private static int clampByte(float value) {
