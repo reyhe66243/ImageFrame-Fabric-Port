@@ -34,7 +34,7 @@ public class FilledMapTooltipComponent implements MapTooltipComponent {
 
     @Override
     public void extractImage(Font font, int x, int y, int width, int height, GuiGraphicsExtractor graphics) {
-        // Version-agnostic overload: exists with the same descriptor in 26.1.2, 26.2, 26.3 and 26.4.
+        // Version-agnostic overload: exists with the same descriptor in 26.1.2, 26.2, 26.3, 26.4 and 26.4.1.
         // Avoids RenderPipelines.GUI_TEXTURED, whose RenderPipeline type moved package in 26.3.
         // Signature: (texture, x0, y0, x1, y1, u0, u1, v0, v1) -> full texture into a 64x64 box.
         graphics.blit(background, x, y, x + 64, y + 64, 0.0F, 1.0F, 0.0F, 1.0F);

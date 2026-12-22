@@ -79,10 +79,12 @@ public class ImageFrameNetworkHandler {
         // Clean up on disconnect
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
             hdClients.remove(handler.getPlayer().getUUID());
+            server.execute(() -> FabricImageMapManager.refreshOnlinePlayersSnapshot(server.getPlayerList()));
         });
 
         // Send handshake on join only if client supports the custom channel
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            FabricImageMapManager.refreshOnlinePlayersSnapshot(server.getPlayerList());
             ServerPlayer player = handler.getPlayer();
             if (ServerPlayNetworking.canSend(player, ClientboundAcknowledgement.ID)) {
                 long handshakeId = ThreadLocalRandom.current().nextLong();
@@ -98,80 +100,97 @@ public class ImageFrameNetworkHandler {
         FabricImageMapManager manager = FabricImageMapManager.getInstance();
         FabricImageMap map = manager.getMapByMapId(mapId);
 
-        if (map == null) {
-            // Map not found, reject
-            ServerPlayNetworking.send(player, new ClientboundHdImageResponse(mapId, false, new byte[0], Optional.empty(), 0, 1));
+        if (map == null || map.deleted) {
+            ServerPlayNetworking.send(player, new ClientboundHdImageResponse(mapId, false, new byte[0], Optional.empty(), reqFrameIndex, 1));
             return;
         }
 
         int tileIndex = manager.getTileIndex(map, mapId);
         if (tileIndex < 0) {
-            ServerPlayNetworking.send(player, new ClientboundHdImageResponse(mapId, false, new byte[0], Optional.empty(), 0, 1));
+            ServerPlayNetworking.send(player, new ClientboundHdImageResponse(mapId, false, new byte[0], Optional.empty(), reqFrameIndex, 1));
             return;
         }
-
-        // Read the PNG file from disk
-        File dataFolder = new File(ImageFrameMod.instance.getConfigFolder(), "data");
-        File mapFolder = new File(dataFolder, String.valueOf(map.index));
 
         // Determine the PNG filename
         String pngFilename;
         int numFrames = 1;
-        int frameIndex = 0;
+        int frameIndex = reqFrameIndex;
 
         if (map.isAnimated) {
-            numFrames = (map.framesColors != null && !map.framesColors.isEmpty())
-                    ? map.framesColors.size()
+            java.util.List<byte[][]> frames = map.framesColors;
+            numFrames = (frames != null && !frames.isEmpty())
+                    ? frames.size()
                     : Math.max(1, map.frameCount);
-            frameIndex = (reqFrameIndex >= 0 && reqFrameIndex < numFrames) ? reqFrameIndex : map.currentFrameIndex;
+            if (reqFrameIndex < 0 || reqFrameIndex >= numFrames) {
+                ServerPlayNetworking.send(player, new ClientboundHdImageResponse(mapId, false, new byte[0], Optional.empty(), reqFrameIndex, numFrames));
+                return;
+            }
             pngFilename = (tileIndex * numFrames + frameIndex) + ".png";
         } else {
+            if (reqFrameIndex != 0) {
+                ServerPlayNetworking.send(player, new ClientboundHdImageResponse(mapId, false, new byte[0], Optional.empty(), reqFrameIndex, 1));
+                return;
+            }
+            frameIndex = 0;
             pngFilename = tileIndex + ".png";
         }
 
+        File dataFolder = new File(ImageFrameMod.instance.getConfigFolder(), "data");
+        File mapFolder = new File(dataFolder, String.valueOf(map.index));
         File pngFile = new File(mapFolder, pngFilename);
-        if (!pngFile.exists()) {
-            ServerPlayNetworking.send(player, new ClientboundHdImageResponse(mapId, false, new byte[0], Optional.empty(), frameIndex, numFrames));
-            return;
-        }
+        final int finalFrameIndex = frameIndex;
+        final int finalNumFrames = numFrames;
+        final UUID playerUuid = player.getUUID();
+        final net.minecraft.server.MinecraftServer server = ((net.minecraft.server.level.ServerLevel) player.level()).getServer();
 
-        try {
-            byte[] imageData = Files.readAllBytes(pngFile.toPath());
-
-            if (imageData.length <= MAX_PAYLOAD_SIZE) {
-                // Small enough to send in one packet
-                ServerPlayNetworking.send(player, new ClientboundHdImageResponse(mapId, true, imageData, Optional.empty(), frameIndex, numFrames));
-            } else {
-                // Need multipart transfer
-                int multipartId = multipartIdCounter.incrementAndGet();
-                int totalChunks = (int) Math.ceil((double) imageData.length / MAX_PAYLOAD_SIZE);
-
-                // Send initial response with first chunk and multipart ID
-                byte[] firstChunk = new byte[Math.min(MAX_PAYLOAD_SIZE, imageData.length)];
-                System.arraycopy(imageData, 0, firstChunk, 0, firstChunk.length);
-                ServerPlayNetworking.send(player, new ClientboundHdImageResponse(mapId, true, firstChunk, Optional.of(multipartId), frameIndex, numFrames));
-
-                // Send remaining chunks
-                for (int i = 1; i < totalChunks; i++) {
-                    int offset = i * MAX_PAYLOAD_SIZE;
-                    int length = Math.min(MAX_PAYLOAD_SIZE, imageData.length - offset);
-                    byte[] chunk = new byte[length];
-                    System.arraycopy(imageData, offset, chunk, 0, length);
-                    boolean isLast = (i == totalChunks - 1);
-                    ServerPlayNetworking.send(player, new ClientboundHdImageMultipartResponse(mapId, multipartId, i, chunk, isLast));
+        com.loohp.platformscheduler.Scheduler.runTaskAsynchronously(null, () -> {
+            byte[] imageData = null;
+            if (!map.deleted && pngFile.exists()) {
+                try {
+                    imageData = Files.readAllBytes(pngFile.toPath());
+                } catch (IOException e) {
+                    ImageFrameMod.LOGGER.error("[ImageFrame] Error reading HD image file: ", e);
                 }
             }
-        } catch (IOException e) {
-            ImageFrameMod.LOGGER.error("[ImageFrame] Error reading HD image file: ", e);
-            ServerPlayNetworking.send(player, new ClientboundHdImageResponse(mapId, false, new byte[0], Optional.empty(), frameIndex, numFrames));
-        }
+            final byte[] finalData = imageData;
+            server.execute(() -> {
+                ServerPlayer livePlayer = server.getPlayerList().getPlayer(playerUuid);
+                if (livePlayer != player) {
+                    return;
+                }
+                if (map.deleted || finalData == null || finalData.length == 0) {
+                    ServerPlayNetworking.send(livePlayer, new ClientboundHdImageResponse(mapId, false, new byte[0], Optional.empty(), finalFrameIndex, finalNumFrames));
+                    return;
+                }
+
+                if (finalData.length <= MAX_PAYLOAD_SIZE) {
+                    ServerPlayNetworking.send(livePlayer, new ClientboundHdImageResponse(mapId, true, finalData, Optional.empty(), finalFrameIndex, finalNumFrames));
+                } else {
+                    int multipartId = multipartIdCounter.incrementAndGet();
+                    int totalChunks = (int) Math.ceil((double) finalData.length / MAX_PAYLOAD_SIZE);
+
+                    byte[] firstChunk = new byte[Math.min(MAX_PAYLOAD_SIZE, finalData.length)];
+                    System.arraycopy(finalData, 0, firstChunk, 0, firstChunk.length);
+                    ServerPlayNetworking.send(livePlayer, new ClientboundHdImageResponse(mapId, true, firstChunk, Optional.of(multipartId), finalFrameIndex, finalNumFrames));
+
+                    for (int i = 1; i < totalChunks; i++) {
+                        int offset = i * MAX_PAYLOAD_SIZE;
+                        int length = Math.min(MAX_PAYLOAD_SIZE, finalData.length - offset);
+                        byte[] chunk = new byte[length];
+                        System.arraycopy(finalData, offset, chunk, 0, length);
+                        boolean isLast = (i == totalChunks - 1);
+                        ServerPlayNetworking.send(livePlayer, new ClientboundHdImageMultipartResponse(mapId, multipartId, i, chunk, isLast));
+                    }
+                }
+            });
+        });
     }
 
     private static void handleImageMapDetailsRequest(ServerPlayer player, int index) {
         FabricImageMapManager manager = FabricImageMapManager.getInstance();
         FabricImageMap map = manager.getMapByIndex(index);
 
-        if (map == null) {
+        if (map == null || map.deleted) {
             // Send empty/invalid response
             ServerPlayNetworking.send(player, new ClientboundImageMapDetailsResponse(index, 0, 0, new IntArrayList()));
             return;
@@ -244,12 +263,9 @@ public class ImageFrameNetworkHandler {
         ClientboundImageUpdatedSignal signal = new ClientboundImageUpdatedSignal(new IntOpenHashSet(), mapIds, frameIndex);
 
         try {
-            net.minecraft.server.players.PlayerList playerList = FabricImageMapManager.getPlayerListSourceStatic();
-            if (playerList != null) {
-                for (ServerPlayer player : playerList.getPlayers()) {
-                    if (hdClients.contains(player.getUUID())) {
-                        ServerPlayNetworking.send(player, signal);
-                    }
+            for (ServerPlayer player : FabricImageMapManager.getOnlinePlayersSnapshot()) {
+                if (hdClients.contains(player.getUUID())) {
+                    ServerPlayNetworking.send(player, signal);
                 }
             }
         } catch (Exception e) {

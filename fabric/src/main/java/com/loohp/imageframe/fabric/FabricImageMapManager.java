@@ -36,6 +36,10 @@ import java.io.File;
 import java.io.InputStream;
 import java.net.URI;
 import java.net.URLConnection;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -57,11 +61,11 @@ public class FabricImageMapManager {
         // Animation metadata if it is a GIF
         public volatile boolean isAnimated;
         public volatile int frameCount = 1;
-        public List<byte[][]> framesColors; // Frame list, each frame has [tileIndex][colorBytes]
-        public List<Integer> framesDelays; // Delays in ms
-        public int currentFrameIndex = 0;
-        public long lastFrameUpdate = 0;
-        public boolean isPaused = false;
+        public volatile List<byte[][]> framesColors; // Frame list, each frame has [tileIndex][colorBytes]
+        public volatile List<Integer> framesDelays; // Delays in ms
+        public volatile int currentFrameIndex = 0;
+        public volatile long lastFrameUpdate = 0;
+        public volatile boolean isPaused = false;
 
         // Transient (not persisted): empty maps consumed on creation, refunded if the creation fails
         public int consumedEmptyMaps = 0;
@@ -103,7 +107,11 @@ public class FabricImageMapManager {
                     com.google.gson.JsonArray arr = new com.google.gson.Gson().fromJson(br, com.google.gson.JsonArray.class);
                     if (arr != null) {
                         for (com.google.gson.JsonElement elem : arr) {
-                            invisibleFrames.add(UUID.fromString(elem.getAsString()));
+                            try {
+                                invisibleFrames.add(UUID.fromString(elem.getAsString()));
+                            } catch (Exception e) {
+                                ImageFrameMod.LOGGER.warn("[ImageFrame] Skipping invalid UUID in invisible_frames.json: {}", elem);
+                            }
                         }
                     }
                 }
@@ -113,17 +121,38 @@ public class FabricImageMapManager {
         }
     }
 
+    private static void writeJsonAtomically(File targetFile, com.google.gson.JsonElement json) throws Exception {
+        Path target = targetFile.toPath();
+        Path tmp = target.resolveSibling(targetFile.getName() + ".tmp");
+        try {
+            try (java.io.PrintWriter pw = new java.io.PrintWriter(new java.io.OutputStreamWriter(Files.newOutputStream(tmp), java.nio.charset.StandardCharsets.UTF_8))) {
+                pw.println(new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(json));
+                pw.flush();
+            }
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            tmp = null;
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
     public synchronized void saveInvisibleFrames() {
         try {
             File file = new File(ImageFrameMod.instance.getConfigFolder(), "invisible_frames.json");
-            try (java.io.PrintWriter pw = new java.io.PrintWriter(new java.io.OutputStreamWriter(java.nio.file.Files.newOutputStream(file.toPath()), java.nio.charset.StandardCharsets.UTF_8))) {
-                com.google.gson.JsonArray arr = new com.google.gson.JsonArray();
-                for (UUID uuid : invisibleFrames) {
-                    arr.add(uuid.toString());
-                }
-                pw.println(new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(arr));
-                pw.flush();
+            com.google.gson.JsonArray arr = new com.google.gson.JsonArray();
+            for (UUID uuid : invisibleFrames) {
+                arr.add(uuid.toString());
             }
+            writeJsonAtomically(file, arr);
         } catch (Exception e) {
             ImageFrameMod.LOGGER.error("[ImageFrame] Error saving invisible_frames.json: ", e);
         }
@@ -333,61 +362,60 @@ public class FabricImageMapManager {
             folder.mkdirs();
 
             File dataFile = new File(folder, "data.json");
-            try (java.io.PrintWriter pw = new java.io.PrintWriter(new java.io.OutputStreamWriter(java.nio.file.Files.newOutputStream(dataFile.toPath()), java.nio.charset.StandardCharsets.UTF_8))) {
-                com.google.gson.JsonObject json = new com.google.gson.JsonObject();
-                json.addProperty("type", map.isAnimated ? "imageframe:url_animated" : "imageframe:url_static");
-                json.addProperty("index", map.index);
-                json.addProperty("name", map.name);
-                json.addProperty("url", map.url);
-                json.addProperty("width", map.width);
-                json.addProperty("height", map.height);
-                json.addProperty("ditheringType", map.dithering);
-                json.addProperty("creationTime", map.creationDate);
-                json.addProperty("creator", map.owner.toString());
-                json.addProperty("isCombined", map.isCombined);
+            com.google.gson.JsonObject json = new com.google.gson.JsonObject();
+            json.addProperty("type", map.isAnimated ? "imageframe:url_animated" : "imageframe:url_static");
+            json.addProperty("index", map.index);
+            json.addProperty("name", map.name);
+            json.addProperty("url", map.url);
+            json.addProperty("width", map.width);
+            json.addProperty("height", map.height);
+            json.addProperty("ditheringType", map.dithering);
+            json.addProperty("creationTime", map.creationDate);
+            json.addProperty("creator", map.owner.toString());
+            json.addProperty("isCombined", map.isCombined);
 
-                com.google.gson.JsonArray mapDataArray = new com.google.gson.JsonArray();
-                if (map.isAnimated) {
-                    int u = 0;
-                    int numFrames = (map.framesColors != null && !map.framesColors.isEmpty())
-                            ? map.framesColors.size()
-                            : Math.max(1, map.frameCount);
-                    for (int i = 0; i < map.mapIds.size(); i++) {
-                        int id = map.mapIds.get(i);
-                        com.google.gson.JsonObject obj = new com.google.gson.JsonObject();
-                        obj.addProperty("mapid", id);
-                        com.google.gson.JsonArray framesArray = new com.google.gson.JsonArray();
-                        for (int f = 0; f < numFrames; f++) {
-                            framesArray.add(u + ".png");
-                            u++;
-                        }
-                        obj.add("images", framesArray);
-                        obj.add("markers", new com.google.gson.JsonArray());
-                        mapDataArray.add(obj);
+            com.google.gson.JsonArray mapDataArray = new com.google.gson.JsonArray();
+            if (map.isAnimated) {
+                int u = 0;
+                List<byte[][]> frames = map.framesColors;
+                int numFrames = (frames != null && !frames.isEmpty())
+                        ? frames.size()
+                        : Math.max(1, map.frameCount);
+                for (int i = 0; i < map.mapIds.size(); i++) {
+                    int id = map.mapIds.get(i);
+                    com.google.gson.JsonObject obj = new com.google.gson.JsonObject();
+                    obj.addProperty("mapid", id);
+                    com.google.gson.JsonArray framesArray = new com.google.gson.JsonArray();
+                    for (int f = 0; f < numFrames; f++) {
+                        framesArray.add(u + ".png");
+                        u++;
                     }
-                } else {
-                    for (int i = 0; i < map.mapIds.size(); i++) {
-                        int id = map.mapIds.get(i);
-                        com.google.gson.JsonObject obj = new com.google.gson.JsonObject();
-                        obj.addProperty("mapid", id);
-                        obj.addProperty("image", i + ".png");
-                        obj.add("markers", new com.google.gson.JsonArray());
-                        mapDataArray.add(obj);
-                    }
+                    obj.add("images", framesArray);
+                    obj.add("markers", new com.google.gson.JsonArray());
+                    mapDataArray.add(obj);
                 }
-                json.add("mapdata", mapDataArray);
-
-                if (map.isAnimated && map.framesDelays != null && !map.framesDelays.isEmpty()) {
-                    com.google.gson.JsonArray delaysArray = new com.google.gson.JsonArray();
-                    for (Integer delay : map.framesDelays) {
-                        delaysArray.add(delay != null ? delay : 50);
-                    }
-                    json.add("delays", delaysArray);
+            } else {
+                for (int i = 0; i < map.mapIds.size(); i++) {
+                    int id = map.mapIds.get(i);
+                    com.google.gson.JsonObject obj = new com.google.gson.JsonObject();
+                    obj.addProperty("mapid", id);
+                    obj.addProperty("image", i + ".png");
+                    obj.add("markers", new com.google.gson.JsonArray());
+                    mapDataArray.add(obj);
                 }
-
-                pw.println(new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(json));
-                pw.flush();
             }
+            json.add("mapdata", mapDataArray);
+
+            List<Integer> delays = map.framesDelays;
+            if (map.isAnimated && delays != null && !delays.isEmpty()) {
+                com.google.gson.JsonArray delaysArray = new com.google.gson.JsonArray();
+                for (Integer delay : delays) {
+                    delaysArray.add(delay != null ? delay : 50);
+                }
+                json.add("delays", delaysArray);
+            }
+
+            writeJsonAtomically(dataFile, json);
         } catch (Exception e) {
             ImageFrameMod.LOGGER.error("[ImageFrame] Error saving data.json for " + map.name + ": ", e);
         }
@@ -425,7 +453,7 @@ public class FabricImageMapManager {
 
         try (java.io.BufferedReader reader = java.nio.file.Files.newBufferedReader(dataFile.toPath(), java.nio.charset.StandardCharsets.UTF_8)) {
             com.google.gson.JsonObject json = new com.google.gson.Gson().fromJson(reader, com.google.gson.JsonObject.class);
-            if (!json.has("mapdata")) {
+            if (json == null || !json.has("mapdata")) {
                 return false;
             }
 
@@ -641,6 +669,9 @@ public class FabricImageMapManager {
                     if (dataFile.exists()) {
                         try (java.io.BufferedReader reader = java.nio.file.Files.newBufferedReader(dataFile.toPath(), java.nio.charset.StandardCharsets.UTF_8)) {
                             com.google.gson.JsonObject json = new com.google.gson.Gson().fromJson(reader, com.google.gson.JsonObject.class);
+                            if (json == null) {
+                                continue;
+                            }
 
                             int index = json.has("index") ? json.get("index").getAsInt() : Integer.parseInt(folder.getName());
                             String name = json.has("name") ? json.get("name").getAsString() : folder.getName();
@@ -1637,6 +1668,21 @@ public class FabricImageMapManager {
         if (playerVisibleMapsCache.isEmpty()) {
             updateVisibleMapsCache(pl.getServer());
         }
+        List<byte[][]> frames = map.framesColors;
+        int frameIndex = map.currentFrameIndex;
+        if (frames != null && frameIndex >= 0 && frameIndex < frames.size()) {
+            ServerLevel overworld = pl.getServer().getLevel(Level.OVERWORLD);
+            if (overworld != null) {
+                byte[][] frameColors = frames.get(frameIndex);
+                int tiles = Math.min(map.mapIds.size(), frameColors.length);
+                for (int i = 0; i < tiles; i++) {
+                    MapItemSavedData savedData = overworld.getMapData(new MapId(map.mapIds.get(i)));
+                    if (savedData != null) {
+                        savedData.colors = frameColors[i];
+                    }
+                }
+            }
+        }
         updateAnimationMapDataAndSend(map);
     }
 
@@ -1688,7 +1734,9 @@ public class FabricImageMapManager {
     private final Map<UUID, Set<Integer>> playerVisibleMapsCache = new ConcurrentHashMap<>();
 
     public void updateVisibleMapsCache(net.minecraft.server.MinecraftServer server) {
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        List<ServerPlayer> currentPlayers = List.copyOf(server.getPlayerList().getPlayers());
+        onlinePlayersSnapshot = currentPlayers;
+        for (ServerPlayer player : currentPlayers) {
             Set<Integer> set = new HashSet<>();
             
             // 1. Check hands
@@ -1707,9 +1755,9 @@ public class FabricImageMapManager {
                 }
             }
 
-            // 2. Check nearby ItemFrames within 32 blocks
+            // 2. Check nearby ItemFrames within 64 blocks
             try {
-                net.minecraft.world.phys.AABB box = player.getBoundingBox().inflate(32.0);
+                net.minecraft.world.phys.AABB box = player.getBoundingBox().inflate(64.0);
                 List<ItemFrame> frames = player.level().getEntitiesOfClass(ItemFrame.class, box);
                 for (ItemFrame frame : frames) {
                     ItemStack item = frame.getItem();
@@ -1727,9 +1775,9 @@ public class FabricImageMapManager {
         }
 
         // Clean up offline players
-        if (playerVisibleMapsCache.size() > server.getPlayerCount()) {
+        if (playerVisibleMapsCache.size() > currentPlayers.size()) {
             Set<UUID> onlineUuids = new HashSet<>();
-            for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            for (ServerPlayer player : currentPlayers) {
                 onlineUuids.add(player.getUUID());
             }
             playerVisibleMapsCache.keySet().removeIf(uuid -> !onlineUuids.contains(uuid));
@@ -1768,31 +1816,23 @@ public class FabricImageMapManager {
     }
 
     private void updateAnimationMapDataAndSend(FabricImageMap map) {
-        net.minecraft.server.players.PlayerList pl = playerListSource();
-        if (pl == null) return;
+        List<ServerPlayer> players = onlinePlayersSnapshot;
+        if (players.isEmpty()) return;
 
-        // Find overworld
-        ServerLevel overworld = pl.getServer().getLevel(Level.OVERWORLD);
-        if (overworld == null) return;
-
+        List<byte[][]> frames = map.framesColors;
         int frameIndex = map.currentFrameIndex;
-        if (map.framesColors == null || frameIndex < 0 || frameIndex >= map.framesColors.size()) {
+        if (frames == null || frameIndex < 0 || frameIndex >= frames.size()) {
             return;
         }
-        byte[][] frameColors = map.framesColors.get(frameIndex);
+        byte[][] frameColors = frames.get(frameIndex);
         int tiles = Math.min(map.mapIds.size(), frameColors.length);
         boolean disableBedrock = ImageFrameMod.instance != null && ImageFrameMod.instance.isDisableSmoothAnimationForBedrockPlayers();
 
         for (int i = 0; i < tiles; i++) {
             int id = map.mapIds.get(i);
-            MapItemSavedData savedData = overworld.getMapData(new MapId(id));
-            if (savedData != null) {
-                savedData.colors = frameColors[i];
-            }
-
             // Send the packet only to players who are watching this map
             ClientboundMapItemDataPacket packet = FabricMapHelper.createMapPacket(id, frameColors[i], null);
-            for (ServerPlayer player : pl.getPlayers()) {
+            for (ServerPlayer player : players) {
                 if (disableBedrock && ImageFrameMod.instance.isBedrockPlayer(player.getUUID())) {
                     continue;
                 }
@@ -1812,12 +1852,24 @@ public class FabricImageMapManager {
     }
 
     private static volatile net.minecraft.server.players.PlayerList playerListSource;
+    private static volatile List<ServerPlayer> onlinePlayersSnapshot = Collections.emptyList();
+
+    public static void refreshOnlinePlayersSnapshot(net.minecraft.server.players.PlayerList pl) {
+        onlinePlayersSnapshot = pl != null ? List.copyOf(pl.getPlayers()) : Collections.emptyList();
+    }
+
+    public static List<ServerPlayer> getOnlinePlayersSnapshot() {
+        return onlinePlayersSnapshot;
+    }
+
     public static void setPlayerListSource(net.minecraft.server.players.PlayerList source) {
         playerListSource = source;
+        refreshOnlinePlayersSnapshot(source);
     }
 
     public static void onServerStopping() {
         playerListSource = null;
+        onlinePlayersSnapshot = Collections.emptyList();
         if (instance != null) {
             instance.selections.clear();
             instance.playerVisibleMapsCache.clear();

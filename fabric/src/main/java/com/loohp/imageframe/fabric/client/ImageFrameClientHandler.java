@@ -28,7 +28,6 @@ import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -439,11 +438,7 @@ public class ImageFrameClientHandler implements ClientModInitializer {
                         delayedRetries.put(key, clientTick + (40L << retries));
                     } else {
                         retryCounts.remove(key);
-                        if (keyFrameIndex(key) == 0) {
-                            int mapId = keyMapId(key);
-                            loadedHdImages.remove(mapId);
-                            deniedMapsUntilTick.put(mapId, clientTick + TIMEOUT_COOLDOWN_TICKS);
-                        }
+                        handleFrameLoadFailure(keyMapId(key), keyFrameIndex(key));
                     }
                 }
             }

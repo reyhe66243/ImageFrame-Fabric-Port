@@ -100,92 +100,107 @@ public class GifReader {
     private static List<ImageFrame> readGifMethodJavaX(InputStream input) throws IOException {
         ImageReader reader = ImageIO.getImageReadersByFormatName("gif").next();
         ImageInputStream stream = ImageIO.createImageInputStream(input);
-        reader.setInput(stream);
-
-        List<ImageFrame> frames = new LinkedList<>();
-
-        int width = -1;
-        int height = -1;
-
-        IIOMetadata metadata = reader.getStreamMetadata();
-        if (metadata != null) {
-            IIOMetadataNode globalRoot = (IIOMetadataNode) metadata.getAsTree(metadata.getNativeMetadataFormatName());
-
-            NodeList globalScreenDescriptor = globalRoot.getElementsByTagName("LogicalScreenDescriptor");
-
-            if (globalScreenDescriptor != null && globalScreenDescriptor.getLength() > 0) {
-                IIOMetadataNode screenDescriptor = (IIOMetadataNode) globalScreenDescriptor.item(0);
-
-                if (screenDescriptor != null) {
-                    width = Integer.parseInt(screenDescriptor.getAttribute("logicalScreenWidth"));
-                    height = Integer.parseInt(screenDescriptor.getAttribute("logicalScreenHeight"));
-                }
-            }
-        }
-
         BufferedImage master = null;
         Graphics2D masterGraphics = null;
 
-        for (int frameIndex = 0; ; frameIndex++) {
-            BufferedImage image;
-            try {
-                image = reader.read(frameIndex);
-            } catch (IndexOutOfBoundsException io) {
-                break;
-            }
+        try {
+            reader.setInput(stream);
 
-            if (width == -1 || height == -1) {
-                width = image.getWidth();
-                height = image.getHeight();
-            }
+            List<ImageFrame> frames = new LinkedList<>();
 
-            IIOMetadataNode root = (IIOMetadataNode) reader.getImageMetadata(frameIndex).getAsTree("javax_imageio_gif_image_1.0");
-            IIOMetadataNode gce = (IIOMetadataNode) root.getElementsByTagName("GraphicControlExtension").item(0);
-            int delay = Integer.parseInt(gce.getAttribute("delayTime")) * 10;
-            String disposal = gce.getAttribute("disposalMethod");
+            int width = -1;
+            int height = -1;
 
-            int x = 0;
-            int y = 0;
+            IIOMetadata metadata = reader.getStreamMetadata();
+            if (metadata != null) {
+                IIOMetadataNode globalRoot = (IIOMetadataNode) metadata.getAsTree(metadata.getNativeMetadataFormatName());
 
-            if (master == null) {
-                master = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-                masterGraphics = master.createGraphics();
-                masterGraphics.setBackground(new Color(0, 0, 0, 0));
-            } else {
-                NodeList children = root.getChildNodes();
-                for (int nodeIndex = 0; nodeIndex < children.getLength(); nodeIndex++) {
-                    Node nodeItem = children.item(nodeIndex);
-                    if (nodeItem.getNodeName().equals("ImageDescriptor")) {
-                        NamedNodeMap map = nodeItem.getAttributes();
-                        x = Integer.parseInt(map.getNamedItem("imageLeftPosition").getNodeValue());
-                        y = Integer.parseInt(map.getNamedItem("imageTopPosition").getNodeValue());
+                NodeList globalScreenDescriptor = globalRoot.getElementsByTagName("LogicalScreenDescriptor");
+
+                if (globalScreenDescriptor != null && globalScreenDescriptor.getLength() > 0) {
+                    IIOMetadataNode screenDescriptor = (IIOMetadataNode) globalScreenDescriptor.item(0);
+
+                    if (screenDescriptor != null) {
+                        width = Integer.parseInt(screenDescriptor.getAttribute("logicalScreenWidth"));
+                        height = Integer.parseInt(screenDescriptor.getAttribute("logicalScreenHeight"));
                     }
                 }
             }
-            masterGraphics.drawImage(image, x, y, null);
 
-            BufferedImage copy = new BufferedImage(master.getColorModel(), master.copyData(null), master.isAlphaPremultiplied(), null);
-            frames.add(new ImageFrame(copy, delay, disposal));
-
-            if (disposal.equals("restoreToPrevious")) {
-                BufferedImage from = null;
-                for (int i = frameIndex - 1; i >= 0; i--) {
-                    if (!frames.get(i).getDisposal().equals("restoreToPrevious") || frameIndex == 0) {
-                        from = frames.get(i).getImage();
-                        break;
-                    }
+            for (int frameIndex = 0; ; frameIndex++) {
+                BufferedImage image;
+                try {
+                    image = reader.read(frameIndex);
+                } catch (IndexOutOfBoundsException io) {
+                    break;
                 }
 
-                master = new BufferedImage(from.getColorModel(), from.copyData(null), from.isAlphaPremultiplied(), null);
-                masterGraphics = master.createGraphics();
-                masterGraphics.setBackground(new Color(0, 0, 0, 0));
-            } else if (disposal.equals("restoreToBackgroundColor")) {
-                masterGraphics.clearRect(x, y, image.getWidth(), image.getHeight());
+                if (width == -1 || height == -1) {
+                    width = image.getWidth();
+                    height = image.getHeight();
+                }
+
+                IIOMetadataNode root = (IIOMetadataNode) reader.getImageMetadata(frameIndex).getAsTree("javax_imageio_gif_image_1.0");
+                IIOMetadataNode gce = (IIOMetadataNode) root.getElementsByTagName("GraphicControlExtension").item(0);
+                int delay = Integer.parseInt(gce.getAttribute("delayTime")) * 10;
+                String disposal = gce.getAttribute("disposalMethod");
+
+                int x = 0;
+                int y = 0;
+
+                if (master == null) {
+                    master = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+                    masterGraphics = master.createGraphics();
+                    masterGraphics.setBackground(new Color(0, 0, 0, 0));
+                } else {
+                    NodeList children = root.getChildNodes();
+                    for (int nodeIndex = 0; nodeIndex < children.getLength(); nodeIndex++) {
+                        Node nodeItem = children.item(nodeIndex);
+                        if (nodeItem.getNodeName().equals("ImageDescriptor")) {
+                            NamedNodeMap map = nodeItem.getAttributes();
+                            x = Integer.parseInt(map.getNamedItem("imageLeftPosition").getNodeValue());
+                            y = Integer.parseInt(map.getNamedItem("imageTopPosition").getNodeValue());
+                        }
+                    }
+                }
+                masterGraphics.drawImage(image, x, y, null);
+
+                BufferedImage copy = new BufferedImage(master.getColorModel(), master.copyData(null), master.isAlphaPremultiplied(), null);
+                frames.add(new ImageFrame(copy, delay, disposal));
+
+                if (disposal.equals("restoreToPrevious")) {
+                    BufferedImage from = null;
+                    for (int i = frameIndex - 1; i >= 0; i--) {
+                        if (!frames.get(i).getDisposal().equals("restoreToPrevious") || frameIndex == 0) {
+                            from = frames.get(i).getImage();
+                            break;
+                        }
+                    }
+
+                    if (from != null) {
+                        masterGraphics.dispose();
+                        master = new BufferedImage(from.getColorModel(), from.copyData(null), from.isAlphaPremultiplied(), null);
+                        masterGraphics = master.createGraphics();
+                        masterGraphics.setBackground(new Color(0, 0, 0, 0));
+                    }
+                } else if (disposal.equals("restoreToBackgroundColor")) {
+                    masterGraphics.clearRect(x, y, image.getWidth(), image.getHeight());
+                }
+            }
+
+            return frames;
+        } finally {
+            if (masterGraphics != null) {
+                masterGraphics.dispose();
+            }
+            reader.dispose();
+            if (stream != null) {
+                try {
+                    stream.close();
+                } catch (IOException ignored) {
+                }
             }
         }
-        reader.dispose();
-
-        return frames;
     }
 
     private static List<ImageFrame> readGifMethodFallback(InputStream input) throws IOException {

@@ -167,7 +167,7 @@ public class FabricCommandRegistrar {
             "§b/imageframe create <name> <url> <width> <height> [combined|separated] §7- Create image map\n" +
             "§b/imageframe create <name> <url> selection §7- Create on selected frames\n" +
             "§b/imageframe overlay <name> <url> [selection] §7- Add overlay to maps\n" +
-            "§b/imageframe clone <name> <new_name> [selection|combined] §7- Clone an image map\n" +
+            "§b/imageframe clone <name> <new_name> [selection|combined|separated] §7- Clone an image map\n" +
             "§b/imageframe playback <name> <pause|jumpto> [seconds] §7- Control animation playback\n" +
             "§b/imageframe refresh [name] [new_url] §7- Refresh map from source\n" +
             "§b/imageframe info §7- View details of the map in your hand\n" +
@@ -501,6 +501,10 @@ public class FabricCommandRegistrar {
             }
             FabricImageMapManager manager = FabricImageMapManager.getInstance();
             List<ItemFrame> frames = manager.getSelectedFrames(player, sel.corner1, sel.corner2);
+            if (frames.isEmpty()) {
+                context.getSource().sendFailure(Component.literal("§c" + msg("imageframe.messages.selection.invalid")));
+                return 0;
+            }
             if (manager.getSelectionWidth(player, frames) != original.width || manager.getSelectionHeight(player, frames) != original.height) {
                 context.getSource().sendFailure(Component.literal("§c" + msg("imageframe.messages.selection.incorrect_size", original.width, original.height)));
                 return 0;
@@ -693,6 +697,10 @@ public class FabricCommandRegistrar {
                 return 0;
             }
             selectedFrames = manager.getSelectedFrames(player, sel.corner1, sel.corner2);
+            if (selectedFrames.isEmpty()) {
+                context.getSource().sendFailure(Component.literal("§c" + msg("imageframe.messages.selection.invalid")));
+                return 0;
+            }
             if (manager.getSelectionWidth(player, selectedFrames) != map.width || manager.getSelectionHeight(player, selectedFrames) != map.height) {
                 context.getSource().sendFailure(Component.literal("§c" + msg("imageframe.messages.selection.incorrect_size", map.width, map.height)));
                 return 0;

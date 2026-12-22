@@ -127,7 +127,6 @@ public class FabricEventsRegistrar {
             if (entity instanceof ItemFrame && player instanceof ServerPlayer) {
                 ItemFrame itemFrame = (ItemFrame) entity;
                 ServerPlayer serverPlayer = (ServerPlayer) player;
-                ItemStack frameItem = itemFrame.getItem();
 
                 // Selection check
                 if (FabricImageMapManager.getInstance().isSelectionActive(serverPlayer.getUUID())) {
@@ -166,7 +165,7 @@ public class FabricEventsRegistrar {
                 UUID uuid = itemFrame.getUUID();
                 if (FabricImageMapManager.getInstance().isInvisibleFrame(uuid)) {
                     FabricImageMapManager.getInstance().updateInvisibleItemFrame(itemFrame);
-                } else {
+                } else if (itemFrame.tickCount == 0 && itemFrame.getItem().isEmpty()) {
                     double x = itemFrame.getX();
                     double y = itemFrame.getY();
                     double z = itemFrame.getZ();
@@ -438,6 +437,9 @@ public class FabricEventsRegistrar {
     }
 
     private static boolean placeCombinedMap(ServerPlayer player, ItemFrame originFrame, FabricImageMap map) {
+        if (map.mapIds == null || map.mapIds.size() < map.width * map.height) {
+            return false;
+        }
         Direction facing = originFrame.getDirection();
         float yaw = player.getYRot();
 
@@ -529,7 +531,7 @@ public class FabricEventsRegistrar {
 
         FabricImageMapManager manager = FabricImageMapManager.getInstance();
         FabricImageMap map = manager.getMapByIndex(mapIndex);
-        double searchRadius = (map != null ? Math.max(map.width, map.height) : 16) + 2.0;
+        double searchRadius = (map != null ? Math.max(map.width, map.height) : 32) + 2.0;
 
         for (ItemFrame frame : world.getEntitiesOfClass(ItemFrame.class, brokenFrame.getBoundingBox().inflate(searchRadius))) {
             if (frame == brokenFrame || FabricMapHelper.isItemFrameFixed(frame)) {
